@@ -1,0 +1,96 @@
+from bot.db.models import Referral, ReferralStatus
+from bot.services import referral, settings, wallet
+from sqlalchemy import select
+
+
+async def _invite(session, make_user, inviter, invitee_id):
+    invitee = await make_user(invitee_id)
+    assert await referral.register(session, invitee, inviter.id)
+    return invitee
+
+
+async def test_reward_on_verified(session, make_user):
+    a = await make_user(1)
+    b = await _invite(session, make_user, a, 2)
+    r = await referral.on_verified(session, b)
+    assert r and r.amount == 30_000
+    assert a.gift_balance == 30_000
+    # second verification does nothing
+    assert await referral.on_verified(session, b) is None
+    assert a.gift_balance == 30_000
+
+
+async def test_self_invite_and_double_invite(session, make_user):
+    a = await make_user(1)
+    assert not await referral.register(session, a, a.id)
+    b = await _invite(session, make_user, a, 2)
+    assert not await referral.register(session, b, a.id)
+    assert not await referral.register(session, await make_user(3), 999)  # unknown inviter
+
+
+async def test_cap(session, make_user):
+    await settings.set_(session, "referral_cap", "2")
+    a = await make_user(1)
+    for i in range(2, 5):
+        b = await _invite(session, make_user, a, i)
+        await referral.on_verified(session, b)
+    assert a.gift_balance == 60_000
+    last = await session.scalar(select(Referral).where(Referral.invitee_id == 4))
+    assert last.status == ReferralStatus.NO_REWARD
+
+
+async def test_revoke_unspent_claws_back(session, make_user):
+    a = await make_user(1)
+    b = await _invite(session, make_user, a, 2)
+    await referral.on_verified(session, b)
+    r = await referral.revoke(session, b.id)
+    assert r.amount == 30_000 and a.gift_balance == 0
+
+
+async def test_revoke_after_spent_no_clawback(session, make_user):
+    a = await make_user(1)
+    b = await _invite(session, make_user, a, 2)
+    await referral.on_verified(session, b)
+    await wallet.spend_gift(session, a, 30_000, "order:1")
+    r = await referral.revoke(session, b.id)
+    assert r.amount == 0 and a.gift_balance == 0
+
+
+async def test_revoke_partially_spent(session, make_user):
+    a = await make_user(1)
+    b = await _invite(session, make_user, a, 2)
+    await referral.on_verified(session, b)
+    await wallet.spend_gift(session, a, 10_000, "order:1")
+    r = await referral.revoke(session, b.id)
+    assert r.amount == 20_000 and a.gift_balance == 0
+
+
+async def test_revoked_slot_not_freed_and_no_double_reward(session, make_user):
+    await settings.set_(session, "referral_cap", "1")
+    a = await make_user(1)
+    b = await _invite(session, make_user, a, 2)
+    await referral.on_verified(session, b)
+    await referral.revoke(session, b.id)
+    c = await _invite(session, make_user, a, 3)
+    assert await referral.on_verified(session, c) is None
+    assert await referral.on_verified(session, b) is None  # came back: no reward again
+    assert a.gift_balance == 0
+
+
+async def test_refund_unconsumes(session, make_user):
+    a = await make_user(1)
+    b = await _invite(session, make_user, a, 2)
+    await referral.on_verified(session, b)
+    await wallet.spend_gift(session, a, 30_000, "order:1")
+    await wallet.refund_gift(session, a, 30_000, "order:1")
+    r = await referral.revoke(session, b.id)
+    assert r.amount == 30_000 and a.gift_balance == 0
+
+
+async def test_stats(session, make_user):
+    a = await make_user(1)
+    b = await _invite(session, make_user, a, 2)
+    await _invite(session, make_user, a, 3)
+    await referral.on_verified(session, b)
+    s = await referral.stats(session, a.id)
+    assert (s.invited, s.successful, s.earned) == (2, 1, 30_000)

@@ -1,0 +1,140 @@
+from datetime import datetime, timedelta
+from unittest.mock import AsyncMock
+
+import httpx
+import pytest
+
+from bot.db.base import create_all, make_engine, make_sessionmaker
+from bot.db.models import Discount, Order, OrderStatus, Subscription, TopUp, User
+from bot.jobs import job_expire_orders, job_expiry_reminders
+from bot.main import build_dispatcher
+from bot.services import discounts, orders, rates, topups
+
+
+async def test_topup_lifecycle(session, make_user):
+    u = await make_user(10, cash=0)
+    t = await topups.create(session, u, 150_000)
+    await topups.submit_receipt(session, t, "photo1")
+    await topups.approve(session, t)
+    assert t.status == "approved"
+    assert u.cash_balance == 150_000
+
+    t2 = await topups.create(session, u, 50_000)
+    await topups.submit_receipt(session, t2, "photo2")
+    await topups.reject(session, t2, "blurry")
+    assert t2.status == "rejected"
+    assert u.cash_balance == 150_000
+
+
+async def test_discount_validation(session, make_product):
+    p = await make_product(price=200_000)
+    d = Discount(code="SAVE20", kind="percent", value=20, max_uses=1, used_count=0, is_active=True)
+    session.add(d)
+    await session.flush()
+
+    found, amt, err = await discounts.validate(session, "save20", p.id, 200_000)
+    assert found and amt == 40_000 and err == ""
+
+    d.used_count = 1
+    found, amt, err = await discounts.validate(session, "SAVE20", p.id, 200_000)
+    assert found is None and "ظرفیت" in err
+
+    d.used_count = 0
+    d.expires_at = datetime.utcnow() - timedelta(minutes=1)
+    found, amt, err = await discounts.validate(session, "SAVE20", p.id, 200_000)
+    assert found is None and "منقضی" in err
+
+
+async def test_rate_fallback_to_wallex():
+    def handler(request: httpx.Request) -> httpx.Response:
+        if "nobitex" in str(request.url):
+            return httpx.Response(503)
+        return httpx.Response(200, json={"result": {"symbols": {"USDTTMN": {"stats": {"lastPrice": "98500"}}}}})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        res = await rates.fetch_rate(client=client)
+    assert res == (98500, "wallex")
+
+
+async def test_jobs_reminders_and_expiry():
+    engine = make_engine("sqlite+aiosqlite:///:memory:")
+    await create_all(engine)
+    sm = make_sessionmaker(engine)
+    bot = AsyncMock()
+
+    now = datetime.utcnow()
+    async with sm() as s:
+        u = User(id=7, full_name="test", cash_balance=50_000)
+        s.add(u)
+        await s.flush()
+
+        # Stale order with reserved cash
+        o = Order(
+            user_id=7,
+            product_id=1,
+            product_title="P",
+            quantity=1,
+            unit_price=100_000,
+            paid_cash=50_000,
+            card_due=50_000,
+            status=OrderStatus.AWAITING_RECEIPT,
+            created_at=now - timedelta(hours=30),
+        )
+        u.cash_balance = 0
+        s.add(o)
+        await s.flush()
+
+        # Subscription expiring in 2 days
+        sub = Subscription(user_id=7, order_id=o.id, product_id=1, title="GPT", expires_at=now + timedelta(days=2))
+        s.add(sub)
+        t = TopUp(user_id=7, amount=100_000, status="awaiting_receipt", created_at=now - timedelta(hours=30))
+        s.add(t)
+        await s.commit()
+
+    await job_expire_orders(sm, bot)
+    await job_expiry_reminders(sm, bot)
+
+    async with sm() as s:
+        u = await s.get(User, 7)
+        o = await s.get(Order, o.id)
+        sub = await s.get(Subscription, sub.id)
+        t = await s.get(TopUp, t.id)
+        assert u.cash_balance == 50_000
+        assert o.status == OrderStatus.EXPIRED
+        assert t.status == "expired"
+        assert sub.reminded_3d is True
+        assert sub.reminded_1d is False
+
+    # Running reminders again shouldn't send a duplicate 3d reminder
+    calls_before = bot.send_message.await_count
+    await job_expiry_reminders(sm, bot)
+    assert bot.send_message.await_count == calls_before
+
+    # Smoke-test dispatcher wiring
+    dp = build_dispatcher(sm)
+    assert len(dp.sub_routers) == 3
+
+    await engine.dispose()
+
+
+def test_callback_data_roundtrip():
+    from bot.handlers.admin import AdmCb
+    from bot.keyboards import FaqCb, InvCb, ShopCb, SubCb, WalCb
+    from bot.services.notify import ReviewCb
+
+    samples = [
+        AdmCb(s="home"),
+        AdmCb(s="cat", a="list"),
+        AdmCb(s="prod", a="edit", id=5, extra="price"),
+        AdmCb(s="faq", a="del", id=3, extra="cat_7"),
+        ShopCb(a="cats"),
+        ShopCb(a="qty", id=1, n=3),
+        FaqCb(a="cats"),
+        InvCb(a="pay", id=9),
+        WalCb(a="topup"),
+        SubCb(a="renew", id=2),
+        ReviewCb(kind="order", a="ok", id=4),
+    ]
+    for cb in samples:
+        packed = cb.pack()
+        assert type(cb).unpack(packed) == cb
