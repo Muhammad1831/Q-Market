@@ -50,10 +50,14 @@ async def on_my_chat_member(event: ChatMemberUpdated, session: AsyncSession, bot
 
 @router.chat_member()
 async def on_channel_member(event: ChatMemberUpdated, session: AsyncSession, bot: Bot):
-    channel = get_settings().channel_username.lstrip("@").lower()
-    chat_uname = (event.chat.username or "").lstrip("@").lower()
-    if chat_uname != channel:
-        return
+    target = get_settings().channel_username.strip()
+    if target.lstrip("-").isdigit():
+        if str(event.chat.id) != target:
+            return
+    else:
+        chat_uname = (event.chat.username or "").lstrip("@").lower()
+        if chat_uname != target.lstrip("@").lower():
+            return
     uid = event.new_chat_member.user.id
     if event.new_chat_member.status in LEFT_STATUSES:
         await _handle_leave(session, bot, uid, "ref_revoke_left")

@@ -180,3 +180,26 @@ def test_seed_sqlite_and_resilient_admin_ids(tmp_path):
     con3 = sqlite3.connect(dst)
     assert [r[0] for r in con3.execute("SELECT x FROM t").fetchall()] == [42, 99]
     con3.close()
+
+
+async def test_strict_membership_check_and_channel_normalization():
+    from types import SimpleNamespace
+    from aiogram.enums import ChatMemberStatus
+    from bot.config import Settings
+    from bot.services import membership
+
+    assert Settings(_env_file=None, channel_username="qubit_10").channel_username == "@qubit_10"
+    assert Settings(_env_file=None, channel_username="https://t.me/qubit_10").channel_username == "@qubit_10"
+    assert Settings(_env_file=None, channel_username="-10012345").channel_username == "-10012345"
+
+    bot = AsyncMock()
+    bot.get_chat_member.return_value = SimpleNamespace(status=ChatMemberStatus.MEMBER, is_member=True)
+    assert await membership.is_member(bot, 111) is True
+
+    # Immediately after leaving, next check must return False (no stale cache)
+    bot.get_chat_member.return_value = SimpleNamespace(status=ChatMemberStatus.LEFT, is_member=False)
+    assert await membership.is_member(bot, 111) is False
+
+    # API error (e.g. bad channel / bot not admin) must fail CLOSED (False), never open
+    bot.get_chat_member.side_effect = RuntimeError("Bad Request: chat not found")
+    assert await membership.is_member(bot, 111) is False

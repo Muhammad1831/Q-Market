@@ -6,7 +6,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from bot.db.models import TopUp, User
 from bot.i18n import t
 from bot.keyboards import MENU_BUTTONS, WALLET_BTNS, WalCb
-from bot.services import notify, rates, settings, topups
+from bot.services import notify, rates, referral, settings, topups
 from bot.states import WalletStates
 from bot.utils import fmt, fmt_cents, fmt_money, fmt_usd, parse_int, parse_usd_cents, render
 
@@ -19,6 +19,7 @@ async def wallet_view(message: Message, session: AsyncSession, user: User, state
     lang = user.lang
     header = await settings.get_localized(session, "wallet_text", lang)
 
+    eligible, active_refs, min_req = await referral.gift_eligibility(session, user.id)
     if lang == "en":
         total_cents = user.usd_cash_cents + user.usd_gift_cents
         lines = [
@@ -28,6 +29,8 @@ async def wallet_view(message: Message, session: AsyncSession, user: User, state
             f"🎁 Gift Balance: <b>{fmt_cents(user.usd_gift_cents)}</b>",
             f"💰 Total Balance: <b>{fmt_cents(total_cents)}</b>",
         ]
+        if user.usd_gift_cents > 0 and not eligible:
+            lines.extend(["", t("wallet_gift_locked", "en", active=active_refs, min_req=min_req)])
     else:
         rate = await rates.get_rate(session)
         updated_at = await settings.get(session, "usdt_rate_updated_at")
@@ -39,6 +42,8 @@ async def wallet_view(message: Message, session: AsyncSession, user: User, state
             f"🎁 موجودی هدیه: <b>{fmt(user.gift_balance)}</b> تومان ({fmt_usd(user.gift_balance, rate)})",
             f"💰 جمع کل: <b>{fmt(total)}</b> تومان ({fmt_usd(total, rate)})",
         ]
+        if user.gift_balance > 0 and not eligible:
+            lines.extend(["", t("wallet_gift_locked", "fa", active=active_refs, min_req=min_req)])
         if rate > 0:
             lines.append("")
             rate_line = f"📈 نرخ دلار (USDT): {fmt(rate)} تومان"

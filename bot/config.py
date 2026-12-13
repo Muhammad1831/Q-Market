@@ -62,6 +62,22 @@ class Settings(BaseSettings):
             return list(dict.fromkeys(str(x).lstrip("@").lower() for x in v if str(x).strip()))
         return v
 
+    @field_validator("channel_username", mode="before")
+    @classmethod
+    def _normalize_channel(cls, v):
+        if not isinstance(v, str):
+            return v
+        s = v.strip()
+        for prefix in ("https://t.me/", "http://t.me/", "t.me/"):
+            if s.lower().startswith(prefix):
+                s = s[len(prefix) :].split("/")[0].split("?")[0]
+                break
+        if not s:
+            return "@qubit_10"
+        if s.lstrip("-").isdigit():
+            return s
+        return "@" + s.lstrip("@")
+
 
 @lru_cache
 def get_settings() -> Settings:

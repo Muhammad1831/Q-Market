@@ -19,6 +19,7 @@ async def referral_view(message: Message, session: AsyncSession, user: User, bot
     me = await bot.get_me()
     link = f"https://t.me/{me.username}?start=ref_{user.id}"
     cap = await settings.get_int(session, "referral_cap")
+    min_req = await settings.get_int(session, "referral_min_invites")
     st = await referral.stats(session, user.id)
     used_slots = await referral.counted_successes(session, user.id)
 
@@ -33,7 +34,12 @@ async def referral_view(message: Message, session: AsyncSession, user: User, bot
         earned_str = f"{fmt(st.earned)} تومان"
         gift_str = f"{fmt(user.gift_balance)} تومان"
 
-    desc = render(await settings.get_localized(session, "referral_text", lang), reward=reward_str, cap=cap)
+    desc = render(
+        await settings.get_localized(session, "referral_text", lang),
+        reward=reward_str,
+        cap=cap,
+        min_invites=min_req,
+    )
     lines = [
         desc,
         "",
@@ -41,8 +47,17 @@ async def referral_view(message: Message, session: AsyncSession, user: User, bot
         t("ref_success", lang, ok=st.successful, used=used_slots, cap=cap),
         t("ref_earned", lang, amount=earned_str),
         t("ref_current_gift", lang, amount=gift_str),
-        "",
-        t("ref_link_label", lang),
-        f"<code>{link}</code>",
     ]
+    if min_req > 0:
+        if st.successful >= min_req:
+            lines.append(t("ref_unlocked", lang))
+        else:
+            lines.append(t("ref_unlock_progress", lang, active=st.successful, min_req=min_req))
+    lines.extend(
+        [
+            "",
+            t("ref_link_label", lang),
+            f"<code>{link}</code>",
+        ]
+    )
     await message.answer("\n".join(lines))

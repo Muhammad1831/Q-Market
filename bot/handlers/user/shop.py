@@ -11,7 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from bot.db.models import FAQ, Category, Order, OrderStatus, Product, Subscription, User
 from bot.i18n import t
 from bot.keyboards import InfoCb, InvCb, MENU_BUTTONS, SHOP_BTNS, ShopCb, SubCb
-from bot.services import discounts, notify, orders, rates, settings, wallet
+from bot.services import discounts, notify, orders, rates, referral, settings, wallet
 from bot.states import ShopStates
 from bot.utils import fmt, fmt_cents, fmt_money, parse_int, render
 
@@ -202,8 +202,9 @@ async def show_invoice(target: Message, session: AsyncSession, order: Order, use
     curr = order.currency or "TMN"
     product = await session.get(Product, order.product_id)
     gift_allowed = bool(product and product.gift_allowed)
+    eligible, active_refs, min_req = await referral.gift_eligibility(session, user.id)
     cash_bal, gift_bal = wallet.user_balances(user, curr)
-    split = orders.compute_split(order.payable, cash_bal, gift_bal, gift_allowed)
+    split = orders.compute_split(order.payable, cash_bal, gift_bal, gift_allowed and eligible)
 
     lines = [
         t("inv_title", lang, id=order.id),
@@ -223,8 +224,11 @@ async def show_invoice(target: Message, session: AsyncSession, order: Order, use
         lines.append(t("inv_from_cash", lang, amount=fmt_money(split.cash, curr, lang)))
     if split.card:
         lines.append(t("inv_card_due", lang, amount=fmt_money(split.card, curr, lang)))
-    if gift_bal and not gift_allowed:
-        lines.append(t("inv_gift_not_allowed", lang))
+    if gift_bal:
+        if not gift_allowed:
+            lines.append(t("inv_gift_not_allowed", lang))
+        elif not eligible:
+            lines.append(t("inv_gift_locked_invites", lang, active=active_refs, min_req=min_req))
 
     b = InlineKeyboardBuilder()
     b.button(text=t("pay_btn", lang), callback_data=InvCb(a="pay", id=order.id))

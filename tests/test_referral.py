@@ -94,3 +94,53 @@ async def test_stats(session, make_user):
     await referral.on_verified(session, b)
     s = await referral.stats(session, a.id)
     assert (s.invited, s.successful, s.earned) == (2, 1, 30_000)
+
+
+async def test_min_invites_threshold_locks_and_unlocks_gift_spending(session, make_user, make_product):
+    from bot.services import orders
+
+    await settings.set_(session, "referral_min_invites", "3")
+    inviter = await make_user(50, cash=0)
+    prod = await make_product(price=100_000, gift_allowed=True)
+
+    # 2 active referrals -> 60,000 gift balance, but locked (< 3)
+    u2 = await _invite(session, make_user, inviter, 51)
+    u3 = await _invite(session, make_user, inviter, 52)
+    await referral.on_verified(session, u2)
+    await referral.on_verified(session, u3)
+    assert inviter.gift_balance == 60_000
+
+    eligible, active, min_req = await referral.gift_eligibility(session, inviter.id)
+    assert (eligible, active, min_req) == (False, 2, 3)
+
+    o1 = await orders.create_draft(session, inviter, prod, 1)
+    await orders.pay(session, inviter, o1, gift_allowed=True)
+    assert o1.paid_gift == 0 and o1.card_due == 100_000
+    assert inviter.gift_balance == 60_000
+    await orders.cancel(session, o1)
+
+    # 3rd active referral -> unlocked!
+    u4 = await _invite(session, make_user, inviter, 53)
+    await referral.on_verified(session, u4)
+    assert inviter.gift_balance == 90_000
+
+    eligible, active, min_req = await referral.gift_eligibility(session, inviter.id)
+    assert (eligible, active, min_req) == (True, 3, 3)
+
+    # Spend 40,000 of gift balance on a 40,000 product
+    prod_small = await make_product(price=40_000, gift_allowed=True)
+    o2 = await orders.create_draft(session, inviter, prod_small, 1)
+    await orders.pay(session, inviter, o2, gift_allowed=True)
+    assert o2.paid_gift == 40_000 and o2.card_due == 0
+    assert inviter.gift_balance == 50_000
+
+    # If one invitee leaves, active count drops back to 2 -> remaining gift balance locks again
+    await referral.revoke(session, u4.id)
+    eligible, active, min_req = await referral.gift_eligibility(session, inviter.id)
+    assert (eligible, active, min_req) == (False, 2, 3)
+    assert inviter.gift_balance == 20_000
+
+    o3 = await orders.create_draft(session, inviter, prod_small, 1)
+    await orders.pay(session, inviter, o3, gift_allowed=True)
+    assert o3.paid_gift == 0 and o3.card_due == 40_000
+    assert inviter.gift_balance == 20_000

@@ -40,6 +40,25 @@ async def counted_successes(session: AsyncSession, inviter_id: int) -> int:
     ) or 0
 
 
+async def active_successes(session: AsyncSession, inviter_id: int) -> int:
+    """Currently active successful invites (excludes revoked/left invitees)."""
+    return await session.scalar(
+        select(func.count(Referral.id)).where(
+            Referral.inviter_id == inviter_id,
+            Referral.status == ReferralStatus.SUCCESS,
+        )
+    ) or 0
+
+
+async def gift_eligibility(session: AsyncSession, user_id: int) -> tuple[bool, int, int]:
+    """Return (can_spend_gift, active_successful_invites, min_required_invites)."""
+    min_req = await settings.get_int(session, "referral_min_invites")
+    if min_req <= 0:
+        return True, 0, 0
+    active = await active_successes(session, user_id)
+    return active >= min_req, active, min_req
+
+
 async def on_verified(session: AsyncSession, invitee: User) -> RewardResult | None:
     """Invitee passed channel check for the first time -> reward the inviter (if capacity left)."""
     ref = await session.scalar(

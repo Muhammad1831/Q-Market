@@ -5,7 +5,7 @@ import json
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from bot.db.models import Discount, Order, OrderStatus, Product, Subscription, User
-from bot.services import wallet
+from bot.services import referral, wallet
 
 
 class OrderStateError(Exception):
@@ -80,9 +80,10 @@ async def pay(session: AsyncSession, user: User, order: Order, gift_allowed: boo
     """Reserve wallet money. If fully covered -> awaiting_info/awaiting_delivery, else awaiting_receipt."""
     if order.status != OrderStatus.DRAFT:
         raise OrderStateError(order.status)
+    eligible, _, _ = await referral.gift_eligibility(session, user.id)
     cash_bal, gift_bal = wallet.user_balances(user, order.currency)
     cash_w, _ = wallet.wallet_keys(order.currency)
-    split = compute_split(order.payable, cash_bal, gift_bal, gift_allowed)
+    split = compute_split(order.payable, cash_bal, gift_bal, gift_allowed and eligible)
     ref = f"order:{order.id}"
     await wallet.spend_gift(session, user, split.gift, ref, currency=order.currency)
     await wallet.change(session, user, cash_w, -split.cash, "purchase", ref)

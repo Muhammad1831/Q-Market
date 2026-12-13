@@ -99,6 +99,10 @@ STRINGS: dict[str, dict[str, str]] = {
         "fa": "ℹ️ موجودی هدیه برای این محصول قابل استفاده نیست.",
         "en": "ℹ️ Gift balance cannot be used for this product.",
     },
+    "inv_gift_locked_invites": {
+        "fa": "🔒 امکان استفاده از موجودی هدیه تا دعوت حداقل <b>{min_req}</b> نفر وجود ندارد (دعوت موفق فعال شما: {active} از {min_req}).",
+        "en": "🔒 Gift balance cannot be used until you have at least <b>{min_req}</b> active referrals (current: {active} of {min_req}).",
+    },
     "pay_btn": {"fa": "💳 پرداخت", "en": "💳 Pay Now"},
     "rm_disc_btn": {"fa": "❌ حذف کد تخفیف", "en": "❌ Remove Discount Code"},
     "add_disc_btn": {"fa": "🏷 کد تخفیف", "en": "🏷 Apply Discount Code"},
@@ -273,6 +277,18 @@ STRINGS: dict[str, dict[str, str]] = {
     "ref_current_gift": {
         "fa": "🎁 موجودی هدیه فعلی شما: <b>{amount}</b>",
         "en": "🎁 Current Gift Balance: <b>{amount}</b>",
+    },
+    "ref_unlock_progress": {
+        "fa": "🔒 شرط استفاده از هدیه: دعوت حداقل <b>{min_req}</b> نفر (فعلی: {active} از {min_req})",
+        "en": "🔒 Required to unlock gift balance: at least <b>{min_req}</b> active referrals ({active} of {min_req})",
+    },
+    "ref_unlocked": {
+        "fa": "🔓 امکان استفاده از موجودی هدیه برای شما <b>فعال</b> است.",
+        "en": "🔓 Gift balance usage is <b>unlocked</b> for your account.",
+    },
+    "wallet_gift_locked": {
+        "fa": "🔒 استفاده از موجودی هدیه تا دعوت حداقل <b>{min_req}</b> نفر قفل است (فعلی: {active} از {min_req}).",
+        "en": "🔒 Gift balance is locked until you invite at least <b>{min_req}</b> active friends ({active} of {min_req}).",
     },
     "ref_link_label": {
         "fa": "🔗 لینک اختصاصی شما (برای کپی لمس کنید):",
