@@ -165,8 +165,11 @@ def test_seed_sqlite_and_resilient_admin_ids(tmp_path):
 
     b64 = base64.b64encode(gzip.compress(src.read_bytes(), 9)).decode()
     dst = tmp_path / "vol" / "qmarket.db"
+    # Even if a blank placeholder file existed before first seed, it seeds once and writes .seeded marker
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    dst.write_bytes(b"placeholder")
     assert maybe_seed_sqlite(dst, b64) is True
-    assert dst.exists()
+    assert dst.exists() and dst.with_name("qmarket.db.seeded").exists()
     # Second call must NOT overwrite existing DB
     con2 = sqlite3.connect(dst)
     assert con2.execute("SELECT x FROM t").fetchone() == (42,)

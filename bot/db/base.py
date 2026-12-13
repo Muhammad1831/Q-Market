@@ -17,19 +17,25 @@ class Base(DeclarativeBase):
 
 
 def maybe_seed_sqlite(db_path: Path, seed_b64: str | None = None) -> bool:
-    """Bootstrap an empty Persistent Volume with initial SQLite DB from SEED_DB_GZ_B64 once."""
+    """Bootstrap Persistent Volume with initial SQLite DB from SEED_DB_GZ_B64 once (tracked by .seeded marker)."""
     b64 = (seed_b64 if seed_b64 is not None else os.environ.get("SEED_DB_GZ_B64", "")).strip()
     if not b64:
         return False
-    if db_path.exists() and db_path.stat().st_size > 0:
+    marker = db_path.with_name(db_path.name + ".seeded")
+    if marker.exists() and db_path.exists() and db_path.stat().st_size > 0:
         return False
     raw = gzip.decompress(base64.b64decode(b64))
     if not raw.startswith(SQLITE_MAGIC):
         raise ValueError("SEED_DB_GZ_B64 does not contain a valid SQLite database")
     db_path.parent.mkdir(parents=True, exist_ok=True)
+    for suffix in ("-wal", "-shm"):
+        aux = db_path.with_name(db_path.name + suffix)
+        if aux.exists():
+            aux.unlink()
     tmp = db_path.with_name(db_path.name + ".seed_tmp")
     tmp.write_bytes(raw)
     tmp.replace(db_path)
+    marker.write_text("1", encoding="ascii")
     log.info("Bootstrapped initial SQLite database at %s (%d bytes)", db_path, len(raw))
     return True
 
