@@ -119,21 +119,25 @@ async def test_jobs_reminders_and_expiry():
 
 def test_callback_data_roundtrip():
     from bot.handlers.admin import AdmCb
-    from bot.keyboards import FaqCb, InvCb, ShopCb, SubCb, WalCb
+    from bot.keyboards import FaqCb, InfoCb, InvCb, LangCb, ShopCb, SubCb, WalCb
     from bot.services.notify import ReviewCb
 
     samples = [
+        LangCb(code="en", ctx="join"),
+        LangCb(code="fa", ctx="menu"),
         AdmCb(s="home"),
         AdmCb(s="cat", a="list"),
-        AdmCb(s="prod", a="edit", id=5, extra="price"),
+        AdmCb(s="prod", a="edit", id=5, extra="input_prompt"),
         AdmCb(s="faq", a="del", id=3, extra="cat_7"),
         ShopCb(a="cats"),
         ShopCb(a="qty", id=1, n=3),
         FaqCb(a="cats"),
         InvCb(a="pay", id=9),
+        InfoCb(a="fill", id=12),
         WalCb(a="topup"),
         SubCb(a="renew", id=2),
         ReviewCb(kind="order", a="ok", id=4),
+        ReviewCb(kind="order", a="rev", id=4),
     ]
     for cb in samples:
         packed = cb.pack()

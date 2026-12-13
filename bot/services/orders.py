@@ -1,5 +1,6 @@
 from dataclasses import dataclass
 from datetime import datetime, timedelta
+import json
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -11,6 +12,10 @@ class OrderStateError(Exception):
     pass
 
 
+class PriceUnavailableError(Exception):
+    pass
+
+
 @dataclass
 class Split:
     gift: int
@@ -18,22 +23,51 @@ class Split:
     card: int
 
 
+def resolve_product_unit_price(product: Product, currency: str, usdt_rate: int = 0) -> int | None:
+    """Return unit price in Toman (for TMN) or USD cents (for USD)."""
+    if currency != "USD":
+        return product.price
+    if product.price_usd_cents is not None and product.price_usd_cents > 0:
+        return product.price_usd_cents
+    if product.price <= 0:
+        return 0
+    if usdt_rate <= 0:
+        return None
+    return max(1, round(product.price * 100 / usdt_rate))
+
+
 def compute_split(payable: int, cash_balance: int, gift_balance: int, gift_allowed: bool) -> Split:
-    """Gift balance first (only on allowed products), then cash, remainder by card."""
+    """Gift balance first (only on allowed products), then cash, remainder by card/USDT."""
     payable = max(payable, 0)
     use_gift = min(max(gift_balance, 0), payable) if gift_allowed else 0
     use_cash = min(max(cash_balance, 0), payable - use_gift)
     return Split(gift=use_gift, cash=use_cash, card=payable - use_gift - use_cash)
 
 
-async def create_draft(session: AsyncSession, user: User, product: Product, qty: int, renew_of: int | None = None) -> Order:
+async def create_draft(
+    session: AsyncSession,
+    user: User,
+    product: Product,
+    qty: int,
+    renew_of: int | None = None,
+    currency: str | None = None,
+    usdt_rate: int = 0,
+) -> Order:
+    lang = "en" if (user.lang == "en" or currency == "USD") else "fa"
+    curr = currency or ("USD" if lang == "en" else "TMN")
+    unit_price = resolve_product_unit_price(product, curr, usdt_rate)
+    if unit_price is None:
+        raise PriceUnavailableError("USDT rate is not set and product has no explicit USD price")
+
     order = Order(
         user_id=user.id,
         product_id=product.id,
-        product_title=product.title,
+        product_title=product.t_title(lang),
+        currency=curr,
         quantity=qty,
-        unit_price=product.price,
+        unit_price=unit_price,
         duration_days=product.duration_days,
+        input_prompt=product.t_input_prompt(lang).strip(),
         renew_of=renew_of,
         status=OrderStatus.DRAFT,
     )
@@ -43,20 +77,22 @@ async def create_draft(session: AsyncSession, user: User, product: Product, qty:
 
 
 async def pay(session: AsyncSession, user: User, order: Order, gift_allowed: bool) -> Order:
-    """Reserve wallet money. If fully covered -> awaiting_delivery, else awaiting_receipt."""
+    """Reserve wallet money. If fully covered -> awaiting_info/awaiting_delivery, else awaiting_receipt."""
     if order.status != OrderStatus.DRAFT:
         raise OrderStateError(order.status)
-    split = compute_split(order.payable, user.cash_balance, user.gift_balance, gift_allowed)
+    cash_bal, gift_bal = wallet.user_balances(user, order.currency)
+    cash_w, _ = wallet.wallet_keys(order.currency)
+    split = compute_split(order.payable, cash_bal, gift_bal, gift_allowed)
     ref = f"order:{order.id}"
-    await wallet.spend_gift(session, user, split.gift, ref)
-    await wallet.change(session, user, "cash", -split.cash, "purchase", ref)
+    await wallet.spend_gift(session, user, split.gift, ref, currency=order.currency)
+    await wallet.change(session, user, cash_w, -split.cash, "purchase", ref)
     order.paid_gift, order.paid_cash, order.card_due = split.gift, split.cash, split.card
     if order.discount_id:
         d = await session.get(Discount, order.discount_id)
         if d:
             d.used_count += 1
     if split.card == 0:
-        order.status = OrderStatus.AWAITING_DELIVERY
+        order.status = OrderStatus.AWAITING_INFO if order.requires_input else OrderStatus.AWAITING_DELIVERY
         order.paid_at = datetime.utcnow()
     else:
         order.status = OrderStatus.AWAITING_RECEIPT
@@ -67,8 +103,9 @@ async def pay(session: AsyncSession, user: User, order: Order, gift_allowed: boo
 async def _refund(session: AsyncSession, order: Order) -> None:
     user = await session.get(User, order.user_id)
     ref = f"order:{order.id}"
-    await wallet.refund_gift(session, user, order.paid_gift, ref)
-    await wallet.change(session, user, "cash", order.paid_cash, "refund", ref)
+    cash_w, _ = wallet.wallet_keys(order.currency)
+    await wallet.refund_gift(session, user, order.paid_gift, ref, currency=order.currency)
+    await wallet.change(session, user, cash_w, order.paid_cash, "refund", ref)
     if order.discount_id:
         d = await session.get(Discount, order.discount_id)
         if d and d.used_count > 0:
@@ -86,10 +123,18 @@ async def cancel(session: AsyncSession, order: Order, status: str = OrderStatus.
     await session.flush()
 
 
-async def submit_receipt(session: AsyncSession, order: Order, file_id: str) -> None:
+async def submit_receipt(
+    session: AsyncSession,
+    order: Order,
+    file_id: str | None = None,
+    receipt_text: str | None = None,
+) -> None:
     if order.status != OrderStatus.AWAITING_RECEIPT:
         raise OrderStateError(order.status)
+    if not file_id and not (receipt_text and receipt_text.strip()):
+        raise ValueError("Either file_id or receipt_text is required")
     order.receipt_file_id = file_id
+    order.receipt_text = receipt_text.strip() if receipt_text else None
     order.status = OrderStatus.AWAITING_APPROVAL
     await session.flush()
 
@@ -97,8 +142,31 @@ async def submit_receipt(session: AsyncSession, order: Order, file_id: str) -> N
 async def approve(session: AsyncSession, order: Order) -> None:
     if order.status != OrderStatus.AWAITING_APPROVAL:
         raise OrderStateError(order.status)
-    order.status = OrderStatus.AWAITING_DELIVERY
+    order.status = OrderStatus.AWAITING_INFO if order.requires_input else OrderStatus.AWAITING_DELIVERY
     order.paid_at = datetime.utcnow()
+    await session.flush()
+
+
+async def add_customer_input(session: AsyncSession, order: Order, value: str) -> bool:
+    """Append one buyer-submitted entry. Returns True when all `quantity` entries are collected."""
+    if order.status != OrderStatus.AWAITING_INFO:
+        raise OrderStateError(order.status)
+    items = order.inputs_list
+    items.append(value.strip())
+    order.customer_inputs = json.dumps(items, ensure_ascii=False)
+    completed = len(items) >= order.quantity
+    if completed:
+        order.status = OrderStatus.AWAITING_DELIVERY
+    await session.flush()
+    return completed
+
+
+async def request_input_revision(session: AsyncSession, order: Order) -> None:
+    """Clear previously submitted entries and move order back to awaiting_info."""
+    if order.status != OrderStatus.AWAITING_DELIVERY or not order.requires_input:
+        raise OrderStateError(order.status)
+    order.customer_inputs = "[]"
+    order.status = OrderStatus.AWAITING_INFO
     await session.flush()
 
 

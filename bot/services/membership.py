@@ -7,8 +7,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from bot.config import get_settings
 from bot.db.models import User
+from bot.i18n import t
 from bot.services import referral
-from bot.utils import fmt
+from bot.utils import fmt_money
 
 log = logging.getLogger(__name__)
 
@@ -45,10 +46,12 @@ async def mark_verified(session: AsyncSession, bot: Bot, user: User) -> None:
     result = await referral.on_verified(session, user)
     await session.flush()
     if result:
+        inviter = await session.get(User, result.inviter_id)
+        ilang = inviter.lang if inviter else "fa"
         try:
             await bot.send_message(
                 result.inviter_id,
-                f"🎉 یک دعوت موفق! مبلغ {fmt(result.amount)} تومان به موجودی هدیه شما اضافه شد.",
+                t("ref_reward_notice", ilang, amount=fmt_money(result.amount, result.currency, ilang)),
             )
         except Exception:  # noqa: BLE001
             pass

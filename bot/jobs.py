@@ -14,10 +14,11 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from bot.config import get_settings
-from bot.db.models import Order, OrderStatus, Subscription, TopUp
+from bot.db.models import Order, OrderStatus, Subscription, TopUp, User
+from bot.i18n import t
 from bot.keyboards import SubCb
 from bot.services import notify, orders, rates, settings
-from bot.utils import fmt
+from bot.utils import fmt_money
 
 log = logging.getLogger(__name__)
 
@@ -58,20 +59,29 @@ async def job_expiry_reminders(sm: async_sessionmaker, bot: Bot) -> None:
         ).all()
 
         for s in subs:
-            send_label = None
+            when_key = None
             if s.expires_at <= in_1d and not s.reminded_1d:
                 s.reminded_1d = True
                 s.reminded_3d = True
-                send_label = "کمتر از ۱ روز"
+                when_key = "sub_reminder_1d"
             elif not s.reminded_3d:
                 s.reminded_3d = True
-                send_label = "کمتر از ۳ روز"
-            if not send_label:
+                when_key = "sub_reminder_3d"
+            if not when_key:
                 continue
 
+            u = await session.get(User, s.user_id)
+            ulang = u.lang if u else "fa"
             kb = (
                 InlineKeyboardMarkup(
-                    inline_keyboard=[[InlineKeyboardButton(text="🔁 تمدید اشتراک", callback_data=SubCb(a="renew", id=s.id).pack())]]
+                    inline_keyboard=[
+                        [
+                            InlineKeyboardButton(
+                                text=t("sub_reminder_btn", ulang),
+                                callback_data=SubCb(a="renew", id=s.id).pack(),
+                            )
+                        ]
+                    ]
                 )
                 if s.product_id
                 else None
@@ -79,8 +89,13 @@ async def job_expiry_reminders(sm: async_sessionmaker, bot: Bot) -> None:
             try:
                 await bot.send_message(
                     s.user_id,
-                    f"⏰ یادآوری انقضای اشتراک\n\n"
-                    f"اشتراک <b>#{s.id} ({html.escape(s.title)})</b> تا <b>{send_label}</b> دیگر منقضی می‌شود.",
+                    t(
+                        "sub_reminder_msg",
+                        ulang,
+                        id=s.id,
+                        title=html.escape(s.title),
+                        when=t(when_key, ulang),
+                    ),
                     reply_markup=kb,
                 )
             except Exception as e:  # noqa: BLE001
@@ -103,13 +118,15 @@ async def job_expire_orders(sm: async_sessionmaker, bot: Bot) -> None:
         ).all()
         for o in stale_orders:
             refunded = o.paid_cash + o.paid_gift
+            curr = o.currency or "TMN"
             await orders.cancel(session, o, OrderStatus.EXPIRED)
             if refunded:
+                u = await session.get(User, o.user_id)
+                ulang = u.lang if u else "fa"
                 try:
                     await bot.send_message(
                         o.user_id,
-                        f"⌛️ مهلت ارسال فیش سفارش #{o.id} تمام شد و سفارش منقضی گردید.\n"
-                        f"↩️ مبلغ {fmt(refunded)} تومان رزروشده به کیف پول شما برگشت داده شد.",
+                        t("order_expired_refund", ulang, id=o.id, amount=fmt_money(refunded, curr, ulang)),
                     )
                 except Exception:  # noqa: BLE001
                     pass
@@ -119,8 +136,8 @@ async def job_expire_orders(sm: async_sessionmaker, bot: Bot) -> None:
                 select(TopUp).where(TopUp.status == "awaiting_receipt", TopUp.created_at < cutoff)
             )
         ).all()
-        for t in stale_topups:
-            t.status = "expired"
+        for t_row in stale_topups:
+            t_row.status = "expired"
 
         await session.commit()
 

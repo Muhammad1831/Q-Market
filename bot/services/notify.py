@@ -11,19 +11,20 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from bot.config import get_settings
 from bot.db.models import AdminMessage, Order, OrderStatus, TopUp, User
-from bot.utils import fmt
+from bot.utils import fmt_money
 
 log = logging.getLogger(__name__)
 
 
 class ReviewCb(CallbackData, prefix="rv"):
     kind: str  # order | topup
-    a: str  # ok | no
+    a: str  # ok | no | rev
     id: int
 
 
 STATUS_FA = {
     OrderStatus.AWAITING_APPROVAL: "⏳ در انتظار تایید فیش",
+    OrderStatus.AWAITING_INFO: "📝 فیش تایید شد — منتظر ارسال اطلاعات توسط کاربر",
     OrderStatus.AWAITING_DELIVERY: "📬 پرداخت شده — برای تحویل روی همین پیام ریپلای بزنید",
     OrderStatus.DELIVERED: "✅ تحویل داده شد",
     OrderStatus.REJECTED: "❌ رد شد",
@@ -40,24 +41,40 @@ TOPUP_STATUS_FA = {
 
 def user_line(user: User) -> str:
     uname = f"@{user.username}" if user.username else "—"
-    return f"👤 {html.escape(user.full_name or '')} | {uname} | <code>{user.id}</code>"
+    lang_badge = "🇬🇧 EN" if user.lang == "en" else "🇮🇷 FA"
+    return f"👤 {html.escape(user.full_name or '')} | {uname} | <code>{user.id}</code> | {lang_badge}"
 
 
 def order_caption(order: Order, user: User) -> str:
+    curr = order.currency or "TMN"
+    curr_badge = "💵 USDT (دلار)" if curr == "USD" else "🇮🇷 تومان"
     lines = [
-        f"🧾 <b>سفارش #{order.id}</b>",
+        f"🧾 <b>سفارش #{order.id}</b> ({curr_badge})",
         user_line(user),
         f"📦 {html.escape(order.product_title)} × {order.quantity}",
-        f"💰 مبلغ کل: {fmt(order.subtotal)} تومان",
+        f"💰 مبلغ کل: {fmt_money(order.subtotal, curr)}",
     ]
     if order.discount_amount:
-        lines.append(f"🏷 تخفیف: {fmt(order.discount_amount)} تومان")
+        lines.append(f"🏷 تخفیف: {fmt_money(order.discount_amount, curr)}")
     if order.paid_gift or order.paid_cash:
-        lines.append(f"👛 از کیف پول: {fmt(order.paid_cash)} نقدی + {fmt(order.paid_gift)} هدیه")
+        lines.append(
+            f"👛 از کیف پول: {fmt_money(order.paid_cash, curr)} نقدی + {fmt_money(order.paid_gift, curr)} هدیه"
+        )
     if order.card_due:
-        lines.append(f"💳 کارت‌به‌کارت: <b>{fmt(order.card_due)}</b> تومان")
+        pay_label = "واریزی USDT" if curr == "USD" else "کارت‌به‌کارت"
+        lines.append(f"💳 {pay_label}: <b>{fmt_money(order.card_due, curr)}</b>")
+    if order.receipt_text:
+        lines.append(f"🔗 TxID / رسید متنی:\n<code>{html.escape(order.receipt_text)}</code>")
     if order.renew_of:
         lines.append(f"🔁 تمدید اشتراک #{order.renew_of}")
+    items = order.inputs_list
+    if items:
+        lines.append("")
+        lines.append("📝 <b>اطلاعات ارسالی خریدار:</b>")
+        for idx, item in enumerate(items, start=1):
+            lines.append(f"{idx}. <code>{html.escape(item)}</code>")
+    elif order.requires_input and order.status == OrderStatus.AWAITING_INFO:
+        lines.append(f"📝 اطلاعات خریدار: {len(items)}/{order.quantity} ثبت شده")
     lines.append("")
     lines.append(f"وضعیت: {STATUS_FA.get(order.status, order.status)}")
     if order.status == OrderStatus.REJECTED and order.reject_reason:
@@ -66,13 +83,16 @@ def order_caption(order: Order, user: User) -> str:
 
 
 def topup_caption(topup: TopUp, user: User) -> str:
+    curr = topup.currency or "TMN"
+    curr_badge = "💵 USDT (دلار)" if curr == "USD" else "🇮🇷 تومان"
     lines = [
-        f"💵 <b>افزایش موجودی #{topup.id}</b>",
+        f"💵 <b>افزایش موجودی #{topup.id}</b> ({curr_badge})",
         user_line(user),
-        f"💰 مبلغ: <b>{fmt(topup.amount)}</b> تومان",
-        "",
-        f"وضعیت: {TOPUP_STATUS_FA.get(topup.status, topup.status)}",
+        f"💰 مبلغ: <b>{fmt_money(topup.amount, curr)}</b>",
     ]
+    if topup.receipt_text:
+        lines.append(f"🔗 TxID / رسید متنی:\n<code>{html.escape(topup.receipt_text)}</code>")
+    lines.extend(["", f"وضعیت: {TOPUP_STATUS_FA.get(topup.status, topup.status)}"])
     if topup.status == "rejected" and topup.reject_reason:
         lines.append(f"دلیل: {html.escape(topup.reject_reason)}")
     return "\n".join(lines)
@@ -87,6 +107,21 @@ def review_kb(kind: str, ref_id: int) -> InlineKeyboardMarkup:
             ]
         ]
     )
+
+
+def delivery_kb(order: Order) -> InlineKeyboardMarkup | None:
+    if order.status == OrderStatus.AWAITING_DELIVERY and order.requires_input:
+        return InlineKeyboardMarkup(
+            inline_keyboard=[
+                [
+                    InlineKeyboardButton(
+                        text="🔄 درخواست اصلاح اطلاعات از خریدار",
+                        callback_data=ReviewCb(kind="order", a="rev", id=order.id).pack(),
+                    )
+                ]
+            ]
+        )
+    return None
 
 
 async def get_admin_chat_ids(session: AsyncSession) -> list[int]:
@@ -114,22 +149,34 @@ async def send_to_admins(session: AsyncSession, bot: Bot, kind: str, ref_id: int
 
 
 async def notify_order(session: AsyncSession, bot: Bot, order: Order, user: User) -> None:
-    kb = review_kb("order", order.id) if order.status == OrderStatus.AWAITING_APPROVAL else None
-    await send_to_admins(session, bot, "order", order.id, order_caption(order, user), order.receipt_file_id, kb)
+    if order.status == OrderStatus.AWAITING_APPROVAL:
+        kb = review_kb("order", order.id)
+        photo = order.receipt_file_id
+    else:
+        kb = delivery_kb(order)
+        photo = None
+    await send_to_admins(session, bot, "order", order.id, order_caption(order, user), photo, kb)
 
 
 async def notify_topup(session: AsyncSession, bot: Bot, topup: TopUp, user: User) -> None:
     await send_to_admins(session, bot, "topup", topup.id, topup_caption(topup, user), topup.receipt_file_id, review_kb("topup", topup.id))
 
 
-async def refresh_admin_messages(session: AsyncSession, bot: Bot, kind: str, ref_id: int, text: str) -> None:
-    """Edit every admin copy of an order/topup message to show the new status (and drop buttons)."""
+async def refresh_admin_messages(
+    session: AsyncSession,
+    bot: Bot,
+    kind: str,
+    ref_id: int,
+    text: str,
+    kb: InlineKeyboardMarkup | None = None,
+) -> None:
+    """Edit every admin copy of an order/topup message to show the new status."""
     msgs = (await session.scalars(select(AdminMessage).where(AdminMessage.kind == kind, AdminMessage.ref_id == ref_id))).all()
     for m in msgs:
         try:
-            await bot.edit_message_caption(chat_id=m.chat_id, message_id=m.message_id, caption=text, reply_markup=None)
+            await bot.edit_message_caption(chat_id=m.chat_id, message_id=m.message_id, caption=text, reply_markup=kb)
         except Exception:  # noqa: BLE001
             try:
-                await bot.edit_message_text(chat_id=m.chat_id, message_id=m.message_id, text=text, reply_markup=None)
+                await bot.edit_message_text(chat_id=m.chat_id, message_id=m.message_id, text=text, reply_markup=kb)
             except Exception as e:  # noqa: BLE001
                 log.debug("cannot edit admin message %s: %s", m.id, e)

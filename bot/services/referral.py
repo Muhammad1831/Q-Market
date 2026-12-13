@@ -11,6 +11,7 @@ from bot.services import settings, wallet
 class RewardResult:
     inviter_id: int
     amount: int
+    currency: str = "TMN"
 
 
 async def register(session: AsyncSession, invitee: User, inviter_id: int) -> bool:
@@ -55,11 +56,20 @@ async def on_verified(session: AsyncSession, invitee: User) -> RewardResult | No
         ref.status = ReferralStatus.NO_REWARD
         await session.flush()
         return None
-    reward = await settings.get_int(session, "referral_reward")
+
+    if inviter.lang == "en":
+        currency = "USD"
+        reward = await settings.get_usd_cents(session, "referral_reward_usd")
+    else:
+        currency = "TMN"
+        reward = await settings.get_int(session, "referral_reward")
+
+    _, gift_w = wallet.wallet_keys(currency)
     ref.status = ReferralStatus.SUCCESS
+    ref.currency = currency
     ref.reward = reward
-    await wallet.change(session, inviter, "gift", reward, "referral", f"ref:{invitee.id}")
-    return RewardResult(inviter.id, reward)
+    await wallet.change(session, inviter, gift_w, reward, "referral", f"ref:{invitee.id}")
+    return RewardResult(inviter.id, reward, currency=currency)
 
 
 async def revoke(session: AsyncSession, invitee_id: int) -> RewardResult | None:
@@ -71,22 +81,29 @@ async def revoke(session: AsyncSession, invitee_id: int) -> RewardResult | None:
         return None
     inviter = await session.get(User, ref.inviter_id)
     ref.status = ReferralStatus.REVOKED
+    curr = ref.currency or "TMN"
     claw = 0
     if inviter is not None:
-        claw = min(max(ref.reward - ref.consumed, 0), inviter.gift_balance)
+        _, gift_bal = wallet.user_balances(inviter, curr)
+        _, gift_w = wallet.wallet_keys(curr)
+        claw = min(max(ref.reward - ref.consumed, 0), gift_bal)
         if claw > 0:
-            await wallet.change(session, inviter, "gift", -claw, "revoke", f"ref:{invitee_id}")
+            await wallet.change(session, inviter, gift_w, -claw, "revoke", f"ref:{invitee_id}")
     ref.clawed_back = claw
     await session.flush()
-    return RewardResult(ref.inviter_id, claw)
+    return RewardResult(ref.inviter_id, claw, currency=curr)
 
 
-async def consume(session: AsyncSession, inviter_id: int, amount: int) -> None:
-    """Mark `amount` of gift balance as spent, oldest referral rewards first."""
+async def consume(session: AsyncSession, inviter_id: int, amount: int, currency: str = "TMN") -> None:
+    """Mark `amount` of gift balance as spent, oldest referral rewards of matching currency first."""
     refs = (
         await session.scalars(
             select(Referral)
-            .where(Referral.inviter_id == inviter_id, Referral.status == ReferralStatus.SUCCESS)
+            .where(
+                Referral.inviter_id == inviter_id,
+                Referral.status == ReferralStatus.SUCCESS,
+                Referral.currency == currency,
+            )
             .order_by(Referral.id)
         )
     ).all()
@@ -102,12 +119,16 @@ async def consume(session: AsyncSession, inviter_id: int, amount: int) -> None:
     await session.flush()
 
 
-async def unconsume(session: AsyncSession, inviter_id: int, amount: int) -> None:
+async def unconsume(session: AsyncSession, inviter_id: int, amount: int, currency: str = "TMN") -> None:
     """Reverse of consume (used on refunds), newest first."""
     refs = (
         await session.scalars(
             select(Referral)
-            .where(Referral.inviter_id == inviter_id, Referral.status == ReferralStatus.SUCCESS)
+            .where(
+                Referral.inviter_id == inviter_id,
+                Referral.status == ReferralStatus.SUCCESS,
+                Referral.currency == currency,
+            )
             .order_by(Referral.id.desc())
         )
     ).all()
@@ -125,10 +146,20 @@ class ReferralStats:
     invited: int
     successful: int
     earned: int
+    earned_usd_cents: int = 0
 
 
 async def stats(session: AsyncSession, inviter_id: int) -> ReferralStats:
     refs = (await session.scalars(select(Referral).where(Referral.inviter_id == inviter_id))).all()
     successful = sum(1 for r in refs if r.status == ReferralStatus.SUCCESS)
-    earned = sum(r.reward - r.clawed_back for r in refs if r.status in (ReferralStatus.SUCCESS, ReferralStatus.REVOKED))
-    return ReferralStats(invited=len(refs), successful=successful, earned=earned)
+    earned_tmn = sum(
+        r.reward - r.clawed_back
+        for r in refs
+        if r.status in (ReferralStatus.SUCCESS, ReferralStatus.REVOKED) and (r.currency or "TMN") == "TMN"
+    )
+    earned_usd = sum(
+        r.reward - r.clawed_back
+        for r in refs
+        if r.status in (ReferralStatus.SUCCESS, ReferralStatus.REVOKED) and r.currency == "USD"
+    )
+    return ReferralStats(invited=len(refs), successful=successful, earned=earned_tmn, earned_usd_cents=earned_usd)

@@ -6,6 +6,7 @@ from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from bot.config import get_settings
 from bot.db.models import User
+from bot.i18n import t
 
 
 class DbSessionMiddleware(BaseMiddleware):
@@ -53,9 +54,10 @@ class UserMiddleware(BaseMiddleware):
         data["is_new_user"] = is_new
 
         if user.is_banned and not data["is_admin"]:
+            msg = t("banned", user.lang)
             if isinstance(event, Message):
-                await event.answer("⛔️ دسترسی شما به ربات مسدود شده است.")
+                await event.answer(msg)
             elif isinstance(event, CallbackQuery):
-                await event.answer("⛔️ دسترسی شما مسدود شده است.", show_alert=True)
+                await event.answer(msg, show_alert=True)
             return None
         return await handler(event, data)

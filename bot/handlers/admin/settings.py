@@ -6,30 +6,62 @@ from aiogram.types import CallbackQuery, Message
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from bot.db.seed import EDITABLE, NUMERIC_KEYS
+from bot.db.seed import EDITABLE, EDITABLE_GROUPS, NUMERIC_KEYS, USD_KEYS
 from bot.handlers.admin import AdmCb
 from bot.handlers.admin.panel import edit_or_send
 from bot.keyboards import MENU_BUTTONS
 from bot.services import rates, settings
 from bot.states import AdminStates
-from bot.utils import fmt, parse_int
+from bot.utils import fmt, parse_int, parse_usd_cents
 
 router = Router(name="admin_settings")
 
+GROUP_TITLES = {
+    "fa": "🇮🇷 متن‌ها و پرداخت تومانی",
+    "en": "🇬🇧 متن‌ها و پرداخت دلاری (USDT)",
+    "general": "⚙️ تنظیمات دعوت و سفارش",
+}
 
-def _settings_kb():
+
+def _groups_kb():
     b = InlineKeyboardBuilder()
-    for key, label in EDITABLE.items():
-        b.button(text=label, callback_data=AdmCb(s="set", a="edit", extra=key))
+    for gkey, title in GROUP_TITLES.items():
+        b.button(text=title, callback_data=AdmCb(s="set", a="grp", extra=gkey))
     b.button(text="🔙 بازگشت", callback_data=AdmCb(s="home"))
     b.adjust(1)
     return b.as_markup()
 
 
+def _group_items_kb(grp: str):
+    b = InlineKeyboardBuilder()
+    for key, label in EDITABLE_GROUPS.get(grp, {}).items():
+        b.button(text=label, callback_data=AdmCb(s="set", a="edit", extra=key))
+    b.button(text="🔙 بازگشت به بخش‌ها", callback_data=AdmCb(s="set", a="list"))
+    b.adjust(1)
+    return b.as_markup()
+
+
+def _group_of_key(key: str) -> str:
+    for gkey, items in EDITABLE_GROUPS.items():
+        if key in items:
+            return gkey
+    return "fa"
+
+
 @router.callback_query(AdmCb.filter((F.s == "set") & (F.a == "list")))
 async def settings_list(call: CallbackQuery, state: FSMContext):
     await state.clear()
-    await edit_or_send(call, "💳 <b>تنظیمات و متن‌های قابل ویرایش</b>\nمورد مورد نظر را انتخاب کنید:", _settings_kb())
+    await edit_or_send(call, "💳 <b>تنظیمات و متن‌های قابل ویرایش</b>\nبخش مورد نظر را انتخاب کنید:", _groups_kb())
+    await call.answer()
+
+
+@router.callback_query(AdmCb.filter((F.s == "set") & (F.a == "grp")))
+async def settings_group(call: CallbackQuery, callback_data: AdmCb, state: FSMContext):
+    await state.clear()
+    grp = callback_data.extra
+    if grp not in EDITABLE_GROUPS:
+        return await call.answer()
+    await edit_or_send(call, f"<b>{GROUP_TITLES[grp]}</b>\nمورد مورد نظر را انتخاب کنید:", _group_items_kb(grp))
     await call.answer()
 
 
@@ -57,9 +89,15 @@ async def setting_edit_save(message: Message, session: AsyncSession, state: FSMC
         if n is None or n < 0:
             return await message.answer("❗️ این فیلد باید یک عدد صحیح نامنفی باشد.")
         val = str(n)
+    elif key in USD_KEYS:
+        cents = parse_usd_cents(val)
+        if cents is None or cents < 0:
+            return await message.answer("❗️ مبلغ دلاری نامعتبر است (مثلاً `1.00` یا `0.30`).")
+        val = f"{cents / 100:.2f}"
     await state.clear()
     await settings.set_(session, key, val)
-    await message.answer(f"✅ «{EDITABLE[key]}» به‌روزرسانی شد.", reply_markup=_settings_kb())
+    grp = _group_of_key(key)
+    await message.answer(f"✅ «{EDITABLE[key]}» به‌روزرسانی شد.", reply_markup=_group_items_kb(grp))
 
 
 # ================================================================ USDT RATE

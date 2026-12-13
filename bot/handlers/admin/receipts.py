@@ -10,12 +10,14 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from bot.db.models import AdminMessage, Order, OrderStatus, TopUp, User
 from bot.handlers.admin import AdmCb
 from bot.handlers.admin.panel import edit_or_send
+from bot.handlers.user.shop import prompt_customer_input
+from bot.i18n import t
 from bot.keyboards import MENU_BUTTONS
-from bot.services import notify, orders, topups
+from bot.services import notify, orders, topups, wallet
 from bot.services.notify import ReviewCb
 from bot.services.orders import OrderStateError
 from bot.states import AdminStates
-from bot.utils import fmt, fmt_remaining
+from bot.utils import fmt_money, fmt_remaining
 
 router = Router(name="admin_receipts")
 
@@ -26,7 +28,11 @@ async def pending_orders(call: CallbackQuery, session: AsyncSession):
     rows = (
         await session.scalars(
             select(Order)
-            .where(Order.status.in_([OrderStatus.AWAITING_APPROVAL, OrderStatus.AWAITING_DELIVERY]))
+            .where(
+                Order.status.in_(
+                    [OrderStatus.AWAITING_APPROVAL, OrderStatus.AWAITING_INFO, OrderStatus.AWAITING_DELIVERY]
+                )
+            )
             .order_by(Order.id.desc())
             .limit(20)
         )
@@ -39,13 +45,20 @@ async def pending_orders(call: CallbackQuery, session: AsyncSession):
     lines = ["🧾 <b>سفارشات و فیش‌های در انتظار</b>", ""]
     if not rows and not topup_rows:
         lines.append("✅ موردی در انتظار نیست.")
+    icons = {
+        OrderStatus.AWAITING_APPROVAL: "⏳",
+        OrderStatus.AWAITING_INFO: "📝",
+        OrderStatus.AWAITING_DELIVERY: "📬",
+    }
     for o in rows:
-        icon = "⏳" if o.status == OrderStatus.AWAITING_APPROVAL else "📬"
-        lines.append(f"{icon} سفارش #{o.id} — {html.escape(o.product_title)} × {o.quantity}")
+        icon = icons.get(o.status, "🧾")
+        c_tag = " [USDT]" if o.currency == "USD" else ""
+        lines.append(f"{icon} سفارش #{o.id}{c_tag} — {html.escape(o.product_title)} × {o.quantity}")
         b.button(text=f"{icon} ارسال مجدد سفارش #{o.id}", callback_data=AdmCb(s="ord", a="resend", id=o.id))
-    for t in topup_rows:
-        lines.append(f"💵 شارژ #{t.id} — {fmt(t.amount)} تومان")
-        b.button(text=f"💵 ارسال مجدد شارژ #{t.id}", callback_data=AdmCb(s="ord", a="resend_t", id=t.id))
+    for t_row in topup_rows:
+        curr = t_row.currency or "TMN"
+        lines.append(f"💵 شارژ #{t_row.id} — {fmt_money(t_row.amount, curr)}")
+        b.button(text=f"💵 ارسال مجدد شارژ #{t_row.id}", callback_data=AdmCb(s="ord", a="resend_t", id=t_row.id))
     b.button(text="🔙 بازگشت", callback_data=AdmCb(s="home"))
     b.adjust(1)
     await edit_or_send(call, "\n".join(lines), b.as_markup())
@@ -58,11 +71,11 @@ async def resend_order(call: CallbackQuery, callback_data: AdmCb, session: Async
     if not o:
         return await call.answer("پیدا نشد.", show_alert=True)
     user = await session.get(User, o.user_id)
-    kb = notify.review_kb("order", o.id) if o.status == OrderStatus.AWAITING_APPROVAL else None
     text = notify.order_caption(o, user)
-    if o.receipt_file_id:
-        msg = await bot.send_photo(call.from_user.id, o.receipt_file_id, caption=text, reply_markup=kb)
+    if o.status == OrderStatus.AWAITING_APPROVAL and o.receipt_file_id:
+        msg = await bot.send_photo(call.from_user.id, o.receipt_file_id, caption=text, reply_markup=notify.review_kb("order", o.id))
     else:
+        kb = notify.review_kb("order", o.id) if o.status == OrderStatus.AWAITING_APPROVAL else notify.delivery_kb(o)
         msg = await bot.send_message(call.from_user.id, text, reply_markup=kb)
     session.add(AdminMessage(chat_id=call.from_user.id, message_id=msg.message_id, kind="order", ref_id=o.id))
     await call.answer("ارسال شد.")
@@ -70,23 +83,23 @@ async def resend_order(call: CallbackQuery, callback_data: AdmCb, session: Async
 
 @router.callback_query(AdmCb.filter((F.s == "ord") & (F.a == "resend_t")))
 async def resend_topup(call: CallbackQuery, callback_data: AdmCb, session: AsyncSession, bot: Bot):
-    t = await session.get(TopUp, callback_data.id)
-    if not t:
+    t_row = await session.get(TopUp, callback_data.id)
+    if not t_row:
         return await call.answer("پیدا نشد.", show_alert=True)
-    user = await session.get(User, t.user_id)
-    kb = notify.review_kb("topup", t.id) if t.status == "awaiting_approval" else None
-    text = notify.topup_caption(t, user)
-    if t.receipt_file_id:
-        msg = await bot.send_photo(call.from_user.id, t.receipt_file_id, caption=text, reply_markup=kb)
+    user = await session.get(User, t_row.user_id)
+    kb = notify.review_kb("topup", t_row.id) if t_row.status == "awaiting_approval" else None
+    text = notify.topup_caption(t_row, user)
+    if t_row.receipt_file_id:
+        msg = await bot.send_photo(call.from_user.id, t_row.receipt_file_id, caption=text, reply_markup=kb)
     else:
         msg = await bot.send_message(call.from_user.id, text, reply_markup=kb)
-    session.add(AdminMessage(chat_id=call.from_user.id, message_id=msg.message_id, kind="topup", ref_id=t.id))
+    session.add(AdminMessage(chat_id=call.from_user.id, message_id=msg.message_id, kind="topup", ref_id=t_row.id))
     await call.answer("ارسال شد.")
 
 
 # ---------------------------------------------------------------- approve / reject callbacks
 @router.callback_query(ReviewCb.filter(F.a == "ok"))
-async def approve_cb(call: CallbackQuery, callback_data: ReviewCb, session: AsyncSession, bot: Bot):
+async def approve_cb(call: CallbackQuery, callback_data: ReviewCb, session: AsyncSession, bot: Bot, state: FSMContext):
     if callback_data.kind == "order":
         order = await session.get(Order, callback_data.id)
         if not order:
@@ -96,32 +109,49 @@ async def approve_cb(call: CallbackQuery, callback_data: ReviewCb, session: Asyn
         except OrderStateError:
             return await call.answer("این سفارش قبلاً بررسی شده است.", show_alert=True)
         user = await session.get(User, order.user_id)
+        ulang = user.lang if user else "fa"
         await notify.refresh_admin_messages(session, bot, "order", order.id, notify.order_caption(order, user))
-        try:
-            await bot.send_message(
-                order.user_id,
-                f"✅ فیش سفارش #{order.id} تایید شد!\n"
-                "لطفاً منتظر بمانید تا ادمین اطلاعات اکانت را برایتان ارسال کند. 🙏",
-            )
-        except Exception:  # noqa: BLE001
-            pass
-        await call.answer("✅ تایید شد. برای تحویل روی پیام سفارش ریپلای بزنید.")
+        if order.status == OrderStatus.AWAITING_INFO:
+            try:
+                await prompt_customer_input(
+                    bot,
+                    state.storage,
+                    order,
+                    prefix=t("order_approved_prefix", ulang, id=order.id),
+                    lang=ulang,
+                )
+            except Exception:  # noqa: BLE001
+                pass
+            await call.answer("✅ تایید شد. منتظر ارسال اطلاعات توسط کاربر هستیم.")
+        else:
+            try:
+                await bot.send_message(order.user_id, t("order_approved_wait", ulang, id=order.id))
+            except Exception:  # noqa: BLE001
+                pass
+            await call.answer("✅ تایید شد. برای تحویل روی پیام سفارش ریپلای بزنید.")
     else:
-        t = await session.get(TopUp, callback_data.id)
-        if not t:
+        t_row = await session.get(TopUp, callback_data.id)
+        if not t_row:
             return await call.answer("درخواست شارژ پیدا نشد.", show_alert=True)
         try:
-            await topups.approve(session, t)
+            await topups.approve(session, t_row)
         except OrderStateError:
             return await call.answer("این درخواست قبلاً بررسی شده است.", show_alert=True)
-        user = await session.get(User, t.user_id)
-        await notify.refresh_admin_messages(session, bot, "topup", t.id, notify.topup_caption(t, user))
+        user = await session.get(User, t_row.user_id)
+        ulang = user.lang if user else "fa"
+        curr = t_row.currency or "TMN"
+        cash_bal, _ = wallet.user_balances(user, curr)
+        await notify.refresh_admin_messages(session, bot, "topup", t_row.id, notify.topup_caption(t_row, user))
         try:
             await bot.send_message(
-                t.user_id,
-                f"✅ فیش افزایش موجودی #{t.id} تایید شد!\n"
-                f"مبلغ {fmt(t.amount)} تومان به کیف پول شما اضافه شد.\n"
-                f"💵 موجودی نقدی فعلی: {fmt(user.cash_balance)} تومان",
+                t_row.user_id,
+                t(
+                    "topup_approved_user",
+                    ulang,
+                    id=t_row.id,
+                    amount=fmt_money(t_row.amount, curr, ulang),
+                    balance=fmt_money(cash_bal, curr, ulang),
+                ),
             )
         except Exception:  # noqa: BLE001
             pass
@@ -152,35 +182,87 @@ async def reject_reason_text(message: Message, session: AsyncSession, state: FSM
         except OrderStateError:
             return await message.answer("این سفارش قبلاً بررسی شده است.")
         user = await session.get(User, order.user_id)
+        ulang = user.lang if user else "fa"
+        curr = order.currency or "TMN"
         await notify.refresh_admin_messages(session, bot, "order", order.id, notify.order_caption(order, user))
         refunded = order.paid_cash + order.paid_gift
-        extra = f"\n↩️ مبلغ {fmt(refunded)} تومان رزروشده به کیف پولتان برگشت." if refunded else ""
+        extra = (
+            t("order_rejected_refund_extra", ulang, amount=fmt_money(refunded, curr, ulang))
+            if refunded
+            else ""
+        )
         try:
             await bot.send_message(
                 order.user_id,
-                f"❌ فیش سفارش #{order.id} رد شد.\nدلیل: {html.escape(reason)}{extra}",
+                t("order_rejected_user", ulang, id=order.id, reason=html.escape(reason), extra=extra),
             )
         except Exception:  # noqa: BLE001
             pass
         await message.answer(f"❌ سفارش #{order.id} رد شد و به کاربر اطلاع داده شد.")
     else:
-        t = await session.get(TopUp, ref_id)
-        if not t:
+        t_row = await session.get(TopUp, ref_id)
+        if not t_row:
             return await message.answer("درخواست شارژ پیدا نشد.")
         try:
-            await topups.reject(session, t, reason)
+            await topups.reject(session, t_row, reason)
         except OrderStateError:
             return await message.answer("این درخواست قبلاً بررسی شده است.")
-        user = await session.get(User, t.user_id)
-        await notify.refresh_admin_messages(session, bot, "topup", t.id, notify.topup_caption(t, user))
+        user = await session.get(User, t_row.user_id)
+        ulang = user.lang if user else "fa"
+        await notify.refresh_admin_messages(session, bot, "topup", t_row.id, notify.topup_caption(t_row, user))
         try:
             await bot.send_message(
-                t.user_id,
-                f"❌ فیش افزایش موجودی #{t.id} رد شد.\nدلیل: {html.escape(reason)}",
+                t_row.user_id,
+                t("topup_rejected_user", ulang, id=t_row.id, reason=html.escape(reason)),
             )
         except Exception:  # noqa: BLE001
             pass
-        await message.answer(f"❌ درخواست شارژ #{t.id} رد شد.")
+        await message.answer(f"❌ درخواست شارژ #{t_row.id} رد شد.")
+
+
+# ---------------------------------------------------------------- request customer info revision
+@router.callback_query(ReviewCb.filter((F.kind == "order") & (F.a == "rev")))
+async def revision_start(call: CallbackQuery, callback_data: ReviewCb, session: AsyncSession, state: FSMContext):
+    order = await session.get(Order, callback_data.id)
+    if not order or order.status != OrderStatus.AWAITING_DELIVERY or not order.requires_input:
+        return await call.answer("این سفارش در وضعیت درخواست اصلاح نیست.", show_alert=True)
+    await state.set_state(AdminStates.revision_reason)
+    await state.update_data(order_id=order.id)
+    await call.message.answer(
+        f"🔄 توضیح مربوط به اصلاح اطلاعات سفارش #{order.id} را بنویسید\n"
+        "(اگر کاربر انگلیسی‌زبان است، توضیح را به انگلیسی بنویسید):"
+    )
+    await call.answer()
+
+
+@router.message(AdminStates.revision_reason, F.text, ~F.text.in_(MENU_BUTTONS))
+async def revision_reason_text(message: Message, session: AsyncSession, state: FSMContext, bot: Bot):
+    data = await state.get_data()
+    storage = state.storage
+    await state.clear()
+    order = await session.get(Order, data["order_id"])
+    if not order:
+        return await message.answer("سفارش پیدا نشد.")
+    try:
+        await orders.request_input_revision(session, order)
+    except OrderStateError:
+        return await message.answer("وضعیت سفارش تغییر کرده و امکان درخواست اصلاح نیست.")
+
+    reason = message.text.strip()
+    user = await session.get(User, order.user_id)
+    ulang = user.lang if user else "fa"
+    await notify.refresh_admin_messages(session, bot, "order", order.id, notify.order_caption(order, user))
+    try:
+        await prompt_customer_input(
+            bot,
+            storage,
+            order,
+            prefix=t("revision_prefix", ulang, id=order.id, reason=html.escape(reason)),
+            lang=ulang,
+        )
+    except Exception:  # noqa: BLE001
+        pass
+    await message.answer(f"🔄 درخواست اصلاح اطلاعات برای سفارش #{order.id} به خریدار ارسال شد.")
 
 
 # ---------------------------------------------------------------- delivery via reply
@@ -206,12 +288,13 @@ async def deliver_by_reply(message: Message, session: AsyncSession, bot: Bot, st
 
     subs = await orders.deliver(session, order)
     user = await session.get(User, order.user_id)
+    ulang = user.lang if user else "fa"
     await notify.refresh_admin_messages(session, bot, "order", order.id, notify.order_caption(order, user))
 
     try:
-        header = f"🎉 <b>سفارش #{order.id} ({html.escape(order.product_title)}) تحویل داده شد!</b>"
+        header = t("order_delivered_header", ulang, id=order.id, title=html.escape(order.product_title))
         if subs:
-            header += f"\n{fmt_remaining(subs[0].expires_at)}"
+            header += f"\n{fmt_remaining(subs[0].expires_at, lang=ulang)}"
         await bot.send_message(order.user_id, header)
         await bot.copy_message(chat_id=order.user_id, from_chat_id=message.chat.id, message_id=message.message_id)
         await message.reply(f"✅ سفارش #{order.id} با موفقیت به کاربر ارسال شد و اشتراک ثبت گردید.")
