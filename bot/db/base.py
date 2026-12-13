@@ -1,19 +1,49 @@
+import base64
+import gzip
+import logging
+import os
 from pathlib import Path
 
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker, create_async_engine
 from sqlalchemy.orm import DeclarativeBase
 
+log = logging.getLogger(__name__)
+SQLITE_MAGIC = b"SQLite format 3\x00"
+
 
 class Base(DeclarativeBase):
     pass
+
+
+def maybe_seed_sqlite(db_path: Path, seed_b64: str | None = None) -> bool:
+    """Bootstrap an empty Persistent Volume with initial SQLite DB from SEED_DB_GZ_B64 once."""
+    b64 = (seed_b64 if seed_b64 is not None else os.environ.get("SEED_DB_GZ_B64", "")).strip()
+    if not b64:
+        return False
+    if db_path.exists() and db_path.stat().st_size > 0:
+        return False
+    raw = gzip.decompress(base64.b64decode(b64))
+    if not raw.startswith(SQLITE_MAGIC):
+        raise ValueError("SEED_DB_GZ_B64 does not contain a valid SQLite database")
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = db_path.with_name(db_path.name + ".seed_tmp")
+    tmp.write_bytes(raw)
+    tmp.replace(db_path)
+    log.info("Bootstrapped initial SQLite database at %s (%d bytes)", db_path, len(raw))
+    return True
 
 
 def make_engine(url: str) -> AsyncEngine:
     if url.startswith("sqlite") and ":///" in url:
         path = url.split(":///", 1)[1]
         if path and path != ":memory:":
-            Path(path).parent.mkdir(parents=True, exist_ok=True)
+            db_path = Path(path)
+            db_path.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                maybe_seed_sqlite(db_path)
+            except Exception as e:  # noqa: BLE001
+                log.error("Failed to seed initial SQLite DB: %s", e)
     return create_async_engine(url, echo=False)
 
 

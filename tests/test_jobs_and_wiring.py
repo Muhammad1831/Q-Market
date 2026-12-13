@@ -142,3 +142,38 @@ def test_callback_data_roundtrip():
     for cb in samples:
         packed = cb.pack()
         assert type(cb).unpack(packed) == cb
+
+
+def test_seed_sqlite_and_resilient_admin_ids(tmp_path):
+    import base64
+    import gzip
+    import sqlite3
+
+    from bot.config import Settings
+    from bot.db.base import maybe_seed_sqlite
+
+    s = Settings(_env_file=None, bot_token="1:a", admin_ids="12345, @qubit_support", admin_usernames="other_admin")
+    assert s.admin_ids == [12345]
+    assert "qubit_support" in s.admin_usernames and "other_admin" in s.admin_usernames
+
+    src = tmp_path / "src.db"
+    con = sqlite3.connect(src)
+    con.execute("CREATE TABLE t (x INT);")
+    con.execute("INSERT INTO t VALUES (42);")
+    con.commit()
+    con.close()
+
+    b64 = base64.b64encode(gzip.compress(src.read_bytes(), 9)).decode()
+    dst = tmp_path / "vol" / "qmarket.db"
+    assert maybe_seed_sqlite(dst, b64) is True
+    assert dst.exists()
+    # Second call must NOT overwrite existing DB
+    con2 = sqlite3.connect(dst)
+    assert con2.execute("SELECT x FROM t").fetchone() == (42,)
+    con2.execute("INSERT INTO t VALUES (99);")
+    con2.commit()
+    con2.close()
+    assert maybe_seed_sqlite(dst, b64) is False
+    con3 = sqlite3.connect(dst)
+    assert [r[0] for r in con3.execute("SELECT x FROM t").fetchall()] == [42, 99]
+    con3.close()
