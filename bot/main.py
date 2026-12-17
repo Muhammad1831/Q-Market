@@ -27,13 +27,14 @@ def build_dispatcher(sm) -> Dispatcher:
     dp.include_router(build_admin_router())
 
     # Channel & bot-block events
+    events.router._parent_router = None
     dp.include_router(events.router)
 
     # User routers behind channel membership gate
     user_root = Router(name="user_root")
     user_root.message.middleware(ChannelGateMiddleware())
     user_root.callback_query.middleware(ChannelGateMiddleware())
-    user_root.include_routers(
+    user_subs = (
         start.router,
         shop.router,
         wallet.router,
@@ -41,6 +42,9 @@ def build_dispatcher(sm) -> Dispatcher:
         faq.router,
         referral.router,
     )
+    for sub in user_subs:
+        sub._parent_router = None
+    user_root.include_routers(*user_subs)
     dp.include_router(user_root)
     return dp
 

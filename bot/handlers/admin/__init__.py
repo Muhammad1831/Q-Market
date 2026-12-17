@@ -23,7 +23,7 @@ def build_admin_router() -> Router:
     r = Router(name="admin_root")
     r.message.middleware(AdminOnlyMiddleware())
     r.callback_query.middleware(AdminOnlyMiddleware())
-    r.include_routers(
+    sub_routers = (
         panel.router,
         receipts.router,
         catalog.router,
@@ -33,4 +33,7 @@ def build_admin_router() -> Router:
         broadcast.router,
         stats.router,
     )
+    for sub in sub_routers:
+        sub._parent_router = None
+    r.include_routers(*sub_routers)
     return r

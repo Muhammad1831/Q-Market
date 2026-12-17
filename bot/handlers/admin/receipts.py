@@ -1,6 +1,8 @@
 import html
 
 from aiogram import Bot, F, Router
+from aiogram.dispatcher.event.bases import SkipHandler
+from aiogram.filters import StateFilter
 from aiogram.fsm.context import FSMContext
 from aiogram.types import CallbackQuery, Message
 from aiogram.utils.keyboard import InlineKeyboardBuilder
@@ -266,10 +268,8 @@ async def revision_reason_text(message: Message, session: AsyncSession, state: F
 
 
 # ---------------------------------------------------------------- delivery via reply
-@router.message(F.reply_to_message)
-async def deliver_by_reply(message: Message, session: AsyncSession, bot: Bot, state: FSMContext):
-    if await state.get_state() is not None:
-        return
+@router.message(StateFilter(None), F.reply_to_message, ~F.text.in_(MENU_BUTTONS))
+async def deliver_by_reply(message: Message, session: AsyncSession, bot: Bot):
     am = await session.scalar(
         select(AdminMessage).where(
             AdminMessage.chat_id == message.chat.id,
@@ -278,10 +278,10 @@ async def deliver_by_reply(message: Message, session: AsyncSession, bot: Bot, st
         )
     )
     if not am:
-        return
+        raise SkipHandler()
     order = await session.get(Order, am.ref_id)
     if not order:
-        return
+        raise SkipHandler()
     if order.status != OrderStatus.AWAITING_DELIVERY:
         await message.reply(f"❗️ این سفارش در وضعیت «{notify.STATUS_FA.get(order.status, order.status)}» است و قابل تحویل نیست.")
         return

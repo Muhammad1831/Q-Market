@@ -1,6 +1,8 @@
+import re
 from pathlib import Path
 
 from aiogram import F, Router
+from aiogram.exceptions import TelegramBadRequest
 from aiogram.filters import Command
 from aiogram.fsm.context import FSMContext
 from aiogram.types import CallbackQuery, FSInputFile, InlineKeyboardMarkup, Message
@@ -11,6 +13,45 @@ from bot.handlers.admin import AdmCb
 from bot.keyboards import Btn
 
 router = Router(name="admin_panel")
+_TAG_RE = re.compile(r"<[^>]+>")
+
+
+def split_chunks(text: str, limit: int = 4000) -> list[str]:
+    if len(text) <= 4096:
+        return [text]
+    chunks: list[str] = []
+    cur: list[str] = []
+    cur_len = 0
+    for line in text.split("\n"):
+        while len(line) > limit:
+            if cur:
+                chunks.append("\n".join(cur))
+                cur, cur_len = [], 0
+            chunks.append(line[:limit])
+            line = line[limit:]
+        add_len = len(line) + (1 if cur else 0)
+        if cur and cur_len + add_len > limit:
+            chunks.append("\n".join(cur))
+            cur, cur_len = [line], len(line)
+        else:
+            cur.append(line)
+            cur_len += add_len
+    if cur:
+        chunks.append("\n".join(cur))
+    return chunks or [text[:4096]]
+
+
+async def send_safe(message: Message, text: str, kb: InlineKeyboardMarkup | None = None) -> None:
+    parts = split_chunks(text)
+    for idx, part in enumerate(parts):
+        markup = kb if idx == len(parts) - 1 else None
+        try:
+            await message.answer(part, reply_markup=markup)
+        except TelegramBadRequest as e:
+            if "can't parse entities" in str(e).lower():
+                await message.answer(_TAG_RE.sub("", part), reply_markup=markup, parse_mode=None)
+            else:
+                raise
 
 
 def admin_home_kb() -> InlineKeyboardMarkup:
@@ -28,10 +69,24 @@ def admin_home_kb() -> InlineKeyboardMarkup:
 
 
 async def edit_or_send(call: CallbackQuery, text: str, kb: InlineKeyboardMarkup | None = None) -> None:
+    if len(text) > 4096:
+        await send_safe(call.message, text, kb)
+        return
     try:
         await call.message.edit_text(text, reply_markup=kb)
+    except TelegramBadRequest as e:
+        msg = str(e).lower()
+        if "message is not modified" in msg:
+            return
+        if "can't parse entities" in msg:
+            try:
+                await call.message.edit_text(_TAG_RE.sub("", text), reply_markup=kb, parse_mode=None)
+                return
+            except Exception:  # noqa: BLE001
+                pass
+        await send_safe(call.message, text, kb)
     except Exception:  # noqa: BLE001
-        await call.message.answer(text, reply_markup=kb)
+        await send_safe(call.message, text, kb)
 
 
 @router.message(Command("admin"))

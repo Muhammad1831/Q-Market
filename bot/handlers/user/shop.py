@@ -1,6 +1,8 @@
 import html
+import re
 
 from aiogram import Bot, F, Router
+from aiogram.exceptions import TelegramBadRequest
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.storage.base import BaseStorage, StorageKey
 from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
@@ -9,6 +11,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from bot.db.models import FAQ, Category, Order, OrderStatus, Product, Subscription, User
+from bot.handlers.admin.panel import send_safe
 from bot.i18n import t
 from bot.keyboards import InfoCb, InvCb, MENU_BUTTONS, SHOP_BTNS, ShopCb, SubCb
 from bot.services import discounts, notify, orders, rates, referral, settings, wallet
@@ -18,13 +21,28 @@ from bot.utils import fmt, fmt_cents, fmt_money, parse_int, render
 router = Router(name="user_shop")
 
 MAX_QTY = 20
+_TAG_RE = re.compile(r"<[^>]+>")
 
 
 async def safe_edit(call: CallbackQuery, text: str, kb: InlineKeyboardMarkup | None = None) -> None:
+    if len(text) > 4096:
+        await send_safe(call.message, text, kb)
+        return
     try:
         await call.message.edit_text(text, reply_markup=kb)
+    except TelegramBadRequest as e:
+        msg = str(e).lower()
+        if "message is not modified" in msg:
+            return
+        if "can't parse entities" in msg:
+            try:
+                await call.message.edit_text(_TAG_RE.sub("", text), reply_markup=kb, parse_mode=None)
+                return
+            except Exception:  # noqa: BLE001
+                pass
+        await send_safe(call.message, text, kb)
     except Exception:  # noqa: BLE001
-        await call.message.answer(text, reply_markup=kb)
+        await send_safe(call.message, text, kb)
 
 
 def duration_text(days: int | None, lang: str = "fa") -> str:

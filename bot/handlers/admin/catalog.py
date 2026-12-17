@@ -1,4 +1,5 @@
 import html
+import re
 
 from aiogram import F, Router
 from aiogram.fsm.context import FSMContext
@@ -9,12 +10,55 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from bot.db.models import FAQ, Category, Product
 from bot.handlers.admin import AdmCb
-from bot.handlers.admin.panel import edit_or_send
+from bot.handlers.admin.panel import edit_or_send, send_safe
 from bot.keyboards import MENU_BUTTONS
 from bot.states import AdminStates
 from bot.utils import fmt, fmt_cents, parse_int, parse_usd_cents
 
 router = Router(name="admin_catalog")
+
+_RICH_ENTITY_TYPES = {
+    "bold",
+    "italic",
+    "underline",
+    "strikethrough",
+    "spoiler",
+    "code",
+    "pre",
+    "text_link",
+    "text_mention",
+    "blockquote",
+    "expandable_blockquote",
+    "custom_emoji",
+}
+_HTML_TAG_RE = re.compile(r"</?(?:b|strong|i|em|u|ins|s|strike|del|code|pre|blockquote|tg-spoiler|a)\b[^>]*>", re.I)
+_ANY_TAG_RE = re.compile(r"<[^>]+>")
+
+
+def _plain_text(message: Message) -> str:
+    return (message.text or message.caption or "").strip()
+
+
+def _rich_text(message: Message) -> str:
+    raw = _plain_text(message)
+    if not raw or raw == "-":
+        return raw
+    entities = message.entities or message.caption_entities or []
+    if any(getattr(e, "type", None) in _RICH_ENTITY_TYPES for e in entities):
+        return message.html_text.strip()
+    if _HTML_TAG_RE.search(raw):
+        return raw
+    return html.escape(raw, quote=False)
+
+
+def _preview_snippet(val: str | None, limit: int = 900) -> str:
+    if not val:
+        return "—"
+    if len(val) <= limit:
+        return val
+    plain = html.unescape(_ANY_TAG_RE.sub("", val))
+    clipped = html.escape(plain[:limit], quote=False)
+    return f"{clipped}…\n<i>(متن کامل {len(plain)} کاراکتر ذخیره شده و برای کاربران نمایش داده می‌شود)</i>"
 
 
 # ================================================================ CATEGORIES
@@ -174,8 +218,8 @@ async def _prod_view(session: AsyncSession, prod_id: int):
         f"⏱ مدت: {dur} | 🎁 هدیه: {gift}\n"
         f"وضعیت: {active} | ترتیب: {p.sort_order}\n"
         f"📝 اطلاعات درخواستی از خریدار: <b>{req_info}</b>\n\n"
-        f"📄 توضیحات:\n{p.description or '—'}\n\n"
-        f"📖 راهنما:\n{p.guide or '—'}"
+        f"📄 توضیحات:\n{_preview_snippet(p.description)}\n\n"
+        f"📖 راهنما:\n{_preview_snippet(p.guide)}"
     )
     b = InlineKeyboardBuilder()
     b.button(text="✏️ نام", callback_data=AdmCb(s="prod", a="edit", id=p.id, extra="title"))
@@ -205,8 +249,8 @@ async def _prod_en_view(session: AsyncSession, prod_id: int):
         "(هر موردی که خالی باشد، متن فارسی آن نمایش داده می‌شود)\n\n"
         f"🏷 Title EN: <b>{html.escape(p.title_en) if p.title_en else '—'}</b>\n"
         f"📝 Input Prompt EN: <b>{html.escape(p.input_prompt_en) if p.input_prompt_en else '—'}</b>\n\n"
-        f"📄 Description EN:\n{p.description_en or '—'}\n\n"
-        f"📖 Guide EN:\n{p.guide_en or '—'}"
+        f"📄 Description EN:\n{_preview_snippet(p.description_en)}\n\n"
+        f"📖 Guide EN:\n{_preview_snippet(p.guide_en)}"
     )
     b = InlineKeyboardBuilder()
     b.button(text="✏️ Title (نام انگلیسی)", callback_data=AdmCb(s="prod", a="edit", id=p.id, extra="title_en"))
@@ -246,12 +290,14 @@ async def prod_add_start(call: CallbackQuery, callback_data: AdmCb, state: FSMCo
     await call.answer()
 
 
-@router.message(AdminStates.prod_add, F.text, ~F.text.in_(MENU_BUTTONS))
+@router.message(AdminStates.prod_add, F.text | F.caption, ~F.text.in_(MENU_BUTTONS))
 async def prod_add_step(message: Message, session: AsyncSession, state: FSMContext):
     data = await state.get_data()
     step = data["step"]
     fields = data["fields"]
-    val = message.text.strip()
+    val = _plain_text(message)
+    if not val:
+        return await message.answer("❗️ لطفاً متن معتبر ارسال کنید:")
 
     if step == "title":
         fields["title"] = val
@@ -282,11 +328,11 @@ async def prod_add_step(message: Message, session: AsyncSession, state: FSMConte
         await state.update_data(step="description", fields=fields)
         await message.answer("5️⃣ توضیحات محصول را ارسال کنید:")
     elif step == "description":
-        fields["description"] = val
+        fields["description"] = _rich_text(message)
         await state.update_data(step="guide", fields=fields)
         await message.answer("6️⃣ راهنمای استفاده از محصول را ارسال کنید (برای خالی گذاشتن `-` بفرستید):")
     elif step == "guide":
-        fields["guide"] = "" if val == "-" else val
+        fields["guide"] = "" if val == "-" else _rich_text(message)
         await state.update_data(step="gift", fields=fields)
         await message.answer("7️⃣ آیا موجودی هدیه روی این محصول قابل استفاده باشد؟ (`بله` یا `خیر`):")
     elif step == "gift":
@@ -302,10 +348,12 @@ async def prod_add_step(message: Message, session: AsyncSession, state: FSMConte
         p = Product(category_id=data["cat_id"], **fields)
         session.add(p)
         await session.flush()
+        await session.commit()
         text, kb = await _prod_view(session, p.id)
-        await message.answer(
+        await send_safe(
+            message,
             "✅ محصول ثبت شد! (برای افزودن ترجمه انگلیسی از دکمه «🌐 ترجمه انگلیسی» استفاده کنید)\n\n" + text,
-            reply_markup=kb,
+            kb,
         )
 
 
@@ -331,7 +379,7 @@ async def prod_edit_start(call: CallbackQuery, callback_data: AdmCb, state: FSMC
     await call.answer()
 
 
-@router.message(AdminStates.prod_edit, F.text, ~F.text.in_(MENU_BUTTONS))
+@router.message(AdminStates.prod_edit, F.text | F.caption, ~F.text.in_(MENU_BUTTONS))
 async def prod_edit_save(message: Message, session: AsyncSession, state: FSMContext):
     data = await state.get_data()
     p = await session.get(Product, data["prod_id"])
@@ -339,7 +387,9 @@ async def prod_edit_save(message: Message, session: AsyncSession, state: FSMCont
         await state.clear()
         return await message.answer("محصول پیدا نشد.")
     field = data["field"]
-    val = message.text.strip()
+    val = _plain_text(message)
+    if not val:
+        return await message.answer("❗️ متن خالی است. لطفاً مقدار جدید را ارسال کنید:")
     if field in ("price", "duration_days", "sort_order"):
         n = parse_int(val)
         if n is None or (field != "sort_order" and n < 0):
@@ -353,17 +403,38 @@ async def prod_edit_save(message: Message, session: AsyncSession, state: FSMCont
             if cents is None:
                 return await message.answer("❗️ مبلغ دلاری نامعتبر است (مثلاً `4.99` یا `0`).")
             p.price_usd_cents = cents if cents > 0 else None
-    elif field in ("guide", "input_prompt", "title_en", "description_en", "guide_en", "input_prompt_en"):
+    elif field in ("description", "guide", "description_en", "guide_en"):
+        if field == "description":
+            p.description = "" if val == "-" else _rich_text(message)
+        else:
+            setattr(p, field, "" if val == "-" else _rich_text(message))
+    elif field in ("input_prompt", "title_en", "input_prompt_en"):
         setattr(p, field, "" if val == "-" else val)
     else:
         setattr(p, field, val)
     await state.clear()
     await session.flush()
+    await session.commit()
+
+    notice = "✅ ذخیره شد."
+    if field == "description" and (p.description_en or "").strip():
+        notice += (
+            "\n⚠️ توجه: این محصول «توضیحات انگلیسی» جداگانه هم دارد؛ برای تغییر متن کاربران انگلیسی‌زبان، "
+            "از «🌐 ترجمه انگلیسی» نیز آن را به‌روزرسانی یا با `-` پاک کنید."
+        )
+    elif field == "description_en":
+        notice += "\nℹ️ توجه: کاربران فارسی‌زبان متن بخش «📄 توضیحات» فارسی را مشاهده می‌کنند."
+
     if field.endswith("_en"):
         text, kb = await _prod_en_view(session, p.id)
     else:
         text, kb = await _prod_view(session, p.id)
-    await message.answer("✅ ذخیره شد.\n\n" + text, reply_markup=kb)
+    await send_safe(message, f"{notice}\n\n{text}", kb)
+
+
+@router.message(AdminStates.prod_edit, ~F.text.in_(MENU_BUTTONS))
+async def prod_edit_invalid(message: Message):
+    await message.answer("❗️ متنی در پیام یافت نشد. لطفاً متن جدید را ارسال کنید (اگر عکس/فایل می‌فرستید، متن را در کپشن آن بنویسید).")
 
 
 @router.callback_query(AdmCb.filter((F.s == "prod") & (F.a.in_({"tgift", "tact"}))))
@@ -427,15 +498,17 @@ async def faq_add_start(call: CallbackQuery, callback_data: AdmCb, state: FSMCon
     await call.answer()
 
 
-@router.message(AdminStates.faq_add, F.text, ~F.text.in_(MENU_BUTTONS))
+@router.message(AdminStates.faq_add, F.text | F.caption, ~F.text.in_(MENU_BUTTONS))
 async def faq_add_step(message: Message, session: AsyncSession, state: FSMContext):
     data = await state.get_data()
-    val = message.text.strip()
+    val = _plain_text(message)
+    if not val:
+        return await message.answer("❗️ لطفاً متن معتبر ارسال کنید:")
     if data["step"] == "q":
         await state.update_data(step="a", question=val)
         await message.answer("💬 متن پاسخ (فارسی) را ارسال کنید:")
     elif data["step"] == "a":
-        await state.update_data(step="q_en", answer=val)
+        await state.update_data(step="q_en", answer=_rich_text(message))
         await message.answer("🌐 متن سوال به <b>انگلیسی</b> را ارسال کنید (برای رد کردن `-` بفرستید):")
     elif data["step"] == "q_en":
         if val == "-":
@@ -444,7 +517,7 @@ async def faq_add_step(message: Message, session: AsyncSession, state: FSMContex
             await state.update_data(step="a_en", question_en=val)
             await message.answer("🌐 متن پاسخ به <b>انگلیسی</b> را ارسال کنید:")
     else:
-        await _save_faq(message, session, state, data, data.get("question_en", ""), "" if val == "-" else val)
+        await _save_faq(message, session, state, data, data.get("question_en", ""), "" if val == "-" else _rich_text(message))
 
 
 async def _save_faq(message: Message, session: AsyncSession, state: FSMContext, data: dict, q_en: str, a_en: str) -> None:
@@ -459,8 +532,9 @@ async def _save_faq(message: Message, session: AsyncSession, state: FSMContext, 
     )
     session.add(f)
     await session.flush()
+    await session.commit()
     text, kb = await _faq_list_view(session, data["scope"], data["target_id"])
-    await message.answer("✅ سوال اضافه شد.\n\n" + text, reply_markup=kb)
+    await send_safe(message, "✅ سوال اضافه شد.\n\n" + text, kb)
 
 
 @router.callback_query(AdmCb.filter((F.s == "faq") & (F.a == "del")))
