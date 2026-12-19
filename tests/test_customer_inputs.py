@@ -77,6 +77,11 @@ async def test_card_approve_and_revision_cycle(session, make_user):
     assert await orders.add_customer_input(session, o, "ok2@gmail.com | p2 | 2fa2") is True
     assert o.status == OrderStatus.AWAITING_DELIVERY
 
+    await orders.start_processing(session, o)
+    assert o.status == OrderStatus.PROCESSING
+    await orders.finish_processing(session, o)
+    assert o.status == OrderStatus.READY_TO_DELIVER
+
     subs = await orders.deliver(session, o)
     assert len(subs) == 2
     assert o.status == OrderStatus.DELIVERED

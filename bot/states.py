@@ -6,6 +6,7 @@ class ShopStates(StatesGroup):
     discount = State()
     receipt = State()
     customer_info = State()
+    comment = State()
 
 
 class WalletStates(StatesGroup):
@@ -16,6 +17,7 @@ class WalletStates(StatesGroup):
 class AdminStates(StatesGroup):
     reject_reason = State()
     revision_reason = State()
+    fail_reason = State()
     cat_add = State()
     cat_edit = State()
     prod_add = State()

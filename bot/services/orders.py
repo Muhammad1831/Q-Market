@@ -162,13 +162,58 @@ async def add_customer_input(session: AsyncSession, order: Order, value: str) ->
     return completed
 
 
+async def start_processing(session: AsyncSession, order: Order) -> None:
+    """Move a paid (and info-complete) order to PROCESSING."""
+    if order.status != OrderStatus.AWAITING_DELIVERY:
+        raise OrderStateError(order.status)
+    order.status = OrderStatus.PROCESSING
+    await session.flush()
+
+
+async def finish_processing(session: AsyncSession, order: Order) -> None:
+    """Mark order processing complete so admin can deliver via reply."""
+    if order.status != OrderStatus.PROCESSING:
+        raise OrderStateError(order.status)
+    order.status = OrderStatus.READY_TO_DELIVER
+    await session.flush()
+
+
 async def request_input_revision(session: AsyncSession, order: Order) -> None:
     """Clear previously submitted entries and move order back to awaiting_info."""
-    if order.status != OrderStatus.AWAITING_DELIVERY or not order.requires_input:
+    if order.status not in (
+        OrderStatus.AWAITING_DELIVERY,
+        OrderStatus.PROCESSING,
+        OrderStatus.READY_TO_DELIVER,
+    ) or not order.requires_input:
         raise OrderStateError(order.status)
     order.customer_inputs = "[]"
     order.status = OrderStatus.AWAITING_INFO
     await session.flush()
+
+
+async def fail_and_refund_to_wallet(session: AsyncSession, order: Order, reason: str) -> int:
+    """Cancel an already-paid order that could not be processed and refund full payable to user's bot wallet."""
+    if order.status not in (
+        OrderStatus.AWAITING_INFO,
+        OrderStatus.AWAITING_DELIVERY,
+        OrderStatus.PROCESSING,
+        OrderStatus.READY_TO_DELIVER,
+    ):
+        raise OrderStateError(order.status)
+    user = await session.get(User, order.user_id)
+    ref = f"order:{order.id}"
+    cash_w, _ = wallet.wallet_keys(order.currency)
+    cash_refund = order.paid_cash + order.card_due
+    await wallet.refund_gift(session, user, order.paid_gift, ref, currency=order.currency)
+    await wallet.change(session, user, cash_w, cash_refund, "refund", ref)
+    if order.discount_id:
+        d = await session.get(Discount, order.discount_id)
+        if d and d.used_count > 0:
+            d.used_count -= 1
+    order.status = OrderStatus.CANCELLED
+    order.reject_reason = reason
+    await session.flush()
+    return order.paid_gift + cash_refund
 
 
 async def reject(session: AsyncSession, order: Order, reason: str) -> None:
@@ -181,7 +226,7 @@ async def reject(session: AsyncSession, order: Order, reason: str) -> None:
 
 
 async def deliver(session: AsyncSession, order: Order, now: datetime | None = None) -> list[Subscription]:
-    if order.status != OrderStatus.AWAITING_DELIVERY:
+    if order.status != OrderStatus.READY_TO_DELIVER:
         raise OrderStateError(order.status)
     now = now or datetime.utcnow()
     days = order.duration_days

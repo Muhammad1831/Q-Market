@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 from datetime import datetime
 
-from sqlalchemy import BigInteger, Boolean, DateTime, ForeignKey, Integer, String, Text, func
+from sqlalchemy import BigInteger, Boolean, DateTime, ForeignKey, Integer, String, Text, UniqueConstraint, func
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from bot.db.base import Base
@@ -127,7 +127,9 @@ class OrderStatus:
     AWAITING_RECEIPT = "awaiting_receipt"  # wallet part reserved, waiting for card/USDT receipt
     AWAITING_APPROVAL = "awaiting_approval"  # receipt sent to admin
     AWAITING_INFO = "awaiting_info"  # paid, waiting for buyer to submit required account info
-    AWAITING_DELIVERY = "awaiting_delivery"  # paid (+ info submitted if required), admin must deliver
+    AWAITING_DELIVERY = "awaiting_delivery"  # paid (+ info submitted if required), waiting for admin to start processing
+    PROCESSING = "processing"  # admin started processing the order
+    READY_TO_DELIVER = "ready_to_deliver"  # admin finished processing, ready for reply-delivery
     DELIVERED = "delivered"
     REJECTED = "rejected"
     CANCELLED = "cancelled"
@@ -148,6 +150,7 @@ class Order(Base):
     input_prompt: Mapped[str] = mapped_column(Text, default="")  # snapshot of product prompt
     customer_inputs: Mapped[str] = mapped_column(Text, default="[]")  # JSON list[str]
     discount_id: Mapped[int | None] = mapped_column(ForeignKey("discounts.id", ondelete="SET NULL"))
+    discount_code: Mapped[str | None] = mapped_column(String(64))
     discount_amount: Mapped[int] = mapped_column(Integer, default=0)
     paid_gift: Mapped[int] = mapped_column(Integer, default=0)
     paid_cash: Mapped[int] = mapped_column(Integer, default=0)
@@ -260,3 +263,34 @@ class Setting(Base):
 
     key: Mapped[str] = mapped_column(String(64), primary_key=True)
     value: Mapped[str] = mapped_column(Text)
+
+
+class ProductAlert(Base):
+    """Users waiting to be notified when an out-of-stock (inactive) product is reactivated."""
+
+    __tablename__ = "product_alerts"
+    __table_args__ = (UniqueConstraint("product_id", "user_id", name="uq_product_alert_user"),)
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    product_id: Mapped[int] = mapped_column(ForeignKey("products.id", ondelete="CASCADE"), index=True)
+    user_id: Mapped[int] = mapped_column(BigInteger, ForeignKey("users.id"), index=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+
+
+class CommentStatus:
+    PENDING = "pending"
+    APPROVED = "approved"
+
+
+class ProductComment(Base):
+    """Verified buyer comments on products, moderated by admins."""
+
+    __tablename__ = "product_comments"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    product_id: Mapped[int] = mapped_column(ForeignKey("products.id", ondelete="CASCADE"), index=True)
+    user_id: Mapped[int] = mapped_column(BigInteger, ForeignKey("users.id"), index=True)
+    author_name: Mapped[str] = mapped_column(String(128), default="")
+    text: Mapped[str] = mapped_column(Text)
+    status: Mapped[str] = mapped_column(String(16), default=CommentStatus.PENDING, index=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)

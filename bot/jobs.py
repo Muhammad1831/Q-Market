@@ -18,7 +18,7 @@ from bot.db.models import Order, OrderStatus, Subscription, TopUp, User
 from bot.i18n import t
 from bot.keyboards import SubCb
 from bot.services import notify, orders, rates, settings
-from bot.utils import fmt_money
+from bot.utils import fmt_money, fmt_remaining
 
 log = logging.getLogger(__name__)
 
@@ -44,34 +44,28 @@ async def job_update_rate(sm: async_sessionmaker, bot: Bot) -> None:
 
 async def job_expiry_reminders(sm: async_sessionmaker, bot: Bot) -> None:
     now = datetime.utcnow()
-    in_3d = now + timedelta(days=3)
-    in_1d = now + timedelta(days=1)
-
     async with sm() as session:
+        days = await settings.get_int(session, "sub_reminder_days")
+        if days <= 0:
+            return
+        horizon = now + timedelta(days=days)
+
         subs = (
             await session.scalars(
                 select(Subscription).where(
                     Subscription.expires_at.is_not(None),
                     Subscription.expires_at > now,
-                    Subscription.expires_at <= in_3d,
+                    Subscription.expires_at <= horizon,
+                    Subscription.reminded_3d.is_(False),
                 )
             )
         ).all()
 
         for s in subs:
-            when_key = None
-            if s.expires_at <= in_1d and not s.reminded_1d:
-                s.reminded_1d = True
-                s.reminded_3d = True
-                when_key = "sub_reminder_1d"
-            elif not s.reminded_3d:
-                s.reminded_3d = True
-                when_key = "sub_reminder_3d"
-            if not when_key:
-                continue
-
+            s.reminded_3d = True
             u = await session.get(User, s.user_id)
             ulang = u.lang if u else "fa"
+            rem_str = fmt_remaining(s.expires_at, now=now, lang=ulang)
             kb = (
                 InlineKeyboardMarkup(
                     inline_keyboard=[
@@ -94,7 +88,7 @@ async def job_expiry_reminders(sm: async_sessionmaker, bot: Bot) -> None:
                         ulang,
                         id=s.id,
                         title=html.escape(s.title),
-                        when=t(when_key, ulang),
+                        remaining=rem_str,
                     ),
                     reply_markup=kb,
                 )

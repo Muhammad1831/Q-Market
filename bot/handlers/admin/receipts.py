@@ -4,7 +4,7 @@ from aiogram import Bot, F, Router
 from aiogram.dispatcher.event.bases import SkipHandler
 from aiogram.filters import StateFilter
 from aiogram.fsm.context import FSMContext
-from aiogram.types import CallbackQuery, Message
+from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -14,7 +14,7 @@ from bot.handlers.admin import AdmCb
 from bot.handlers.admin.panel import edit_or_send
 from bot.handlers.user.shop import prompt_customer_input
 from bot.i18n import t
-from bot.keyboards import MENU_BUTTONS
+from bot.keyboards import MENU_BUTTONS, ShopCb
 from bot.services import notify, orders, topups, wallet
 from bot.services.notify import ReviewCb
 from bot.services.orders import OrderStateError
@@ -32,7 +32,13 @@ async def pending_orders(call: CallbackQuery, session: AsyncSession):
             select(Order)
             .where(
                 Order.status.in_(
-                    [OrderStatus.AWAITING_APPROVAL, OrderStatus.AWAITING_INFO, OrderStatus.AWAITING_DELIVERY]
+                    [
+                        OrderStatus.AWAITING_APPROVAL,
+                        OrderStatus.AWAITING_INFO,
+                        OrderStatus.AWAITING_DELIVERY,
+                        OrderStatus.PROCESSING,
+                        OrderStatus.READY_TO_DELIVER,
+                    ]
                 )
             )
             .order_by(Order.id.desc())
@@ -50,7 +56,9 @@ async def pending_orders(call: CallbackQuery, session: AsyncSession):
     icons = {
         OrderStatus.AWAITING_APPROVAL: "⏳",
         OrderStatus.AWAITING_INFO: "📝",
-        OrderStatus.AWAITING_DELIVERY: "📬",
+        OrderStatus.AWAITING_DELIVERY: "📥",
+        OrderStatus.PROCESSING: "⚙️",
+        OrderStatus.READY_TO_DELIVER: "📬",
     }
     for o in rows:
         icon = icons.get(o.status, "🧾")
@@ -73,7 +81,8 @@ async def resend_order(call: CallbackQuery, callback_data: AdmCb, session: Async
     if not o:
         return await call.answer("پیدا نشد.", show_alert=True)
     user = await session.get(User, o.user_id)
-    text = notify.order_caption(o, user)
+    dcode = await notify.resolve_discount_code(session, o)
+    text = notify.order_caption(o, user, discount_code=dcode)
     if o.status == OrderStatus.AWAITING_APPROVAL and o.receipt_file_id:
         msg = await bot.send_photo(call.from_user.id, o.receipt_file_id, caption=text, reply_markup=notify.review_kb("order", o.id))
     else:
@@ -112,7 +121,15 @@ async def approve_cb(call: CallbackQuery, callback_data: ReviewCb, session: Asyn
             return await call.answer("این سفارش قبلاً بررسی شده است.", show_alert=True)
         user = await session.get(User, order.user_id)
         ulang = user.lang if user else "fa"
-        await notify.refresh_admin_messages(session, bot, "order", order.id, notify.order_caption(order, user))
+        dcode = await notify.resolve_discount_code(session, order)
+        await notify.refresh_admin_messages(
+            session,
+            bot,
+            "order",
+            order.id,
+            notify.order_caption(order, user, discount_code=dcode),
+            kb=notify.delivery_kb(order),
+        )
         if order.status == OrderStatus.AWAITING_INFO:
             try:
                 await prompt_customer_input(
@@ -130,7 +147,7 @@ async def approve_cb(call: CallbackQuery, callback_data: ReviewCb, session: Asyn
                 await bot.send_message(order.user_id, t("order_approved_wait", ulang, id=order.id))
             except Exception:  # noqa: BLE001
                 pass
-            await call.answer("✅ تایید شد. برای تحویل روی پیام سفارش ریپلای بزنید.")
+            await call.answer("✅ تایید شد. برای ادامه روی «⚙️ انتقال به در حال پردازش» بزنید.")
     else:
         t_row = await session.get(TopUp, callback_data.id)
         if not t_row:
@@ -186,7 +203,14 @@ async def reject_reason_text(message: Message, session: AsyncSession, state: FSM
         user = await session.get(User, order.user_id)
         ulang = user.lang if user else "fa"
         curr = order.currency or "TMN"
-        await notify.refresh_admin_messages(session, bot, "order", order.id, notify.order_caption(order, user))
+        dcode = await notify.resolve_discount_code(session, order)
+        await notify.refresh_admin_messages(
+            session,
+            bot,
+            "order",
+            order.id,
+            notify.order_caption(order, user, discount_code=dcode),
+        )
         refunded = order.paid_cash + order.paid_gift
         extra = (
             t("order_rejected_refund_extra", ulang, amount=fmt_money(refunded, curr, ulang))
@@ -222,11 +246,133 @@ async def reject_reason_text(message: Message, session: AsyncSession, state: FSM
         await message.answer(f"❌ درخواست شارژ #{t_row.id} رد شد.")
 
 
+# ---------------------------------------------------------------- 3-step order processing & failure refund
+@router.callback_query(ReviewCb.filter((F.kind == "order") & (F.a == "proc")))
+async def start_processing_cb(call: CallbackQuery, callback_data: ReviewCb, session: AsyncSession, bot: Bot):
+    order = await session.get(Order, callback_data.id)
+    if not order:
+        return await call.answer("سفارش پیدا نشد.", show_alert=True)
+    try:
+        await orders.start_processing(session, order)
+    except OrderStateError:
+        return await call.answer("این سفارش در وضعیت شروع پردازش نیست.", show_alert=True)
+
+    user = await session.get(User, order.user_id)
+    ulang = user.lang if user else "fa"
+    dcode = await notify.resolve_discount_code(session, order)
+    await notify.refresh_admin_messages(
+        session,
+        bot,
+        "order",
+        order.id,
+        notify.order_caption(order, user, discount_code=dcode),
+        kb=notify.delivery_kb(order),
+    )
+    try:
+        await bot.send_message(
+            order.user_id,
+            t("order_processing_user", ulang, id=order.id, title=html.escape(order.product_title)),
+        )
+    except Exception:  # noqa: BLE001
+        pass
+    await call.answer("⚙️ سفارش به «در حال پردازش» منتقل شد و به خریدار اطلاع داده شد.")
+
+
+@router.callback_query(ReviewCb.filter((F.kind == "order") & (F.a == "done")))
+async def finish_processing_cb(call: CallbackQuery, callback_data: ReviewCb, session: AsyncSession, bot: Bot):
+    order = await session.get(Order, callback_data.id)
+    if not order:
+        return await call.answer("سفارش پیدا نشد.", show_alert=True)
+    try:
+        await orders.finish_processing(session, order)
+    except OrderStateError:
+        return await call.answer("ابتدا باید سفارش در وضعیت «در حال پردازش» باشد.", show_alert=True)
+
+    user = await session.get(User, order.user_id)
+    dcode = await notify.resolve_discount_code(session, order)
+    await notify.refresh_admin_messages(
+        session,
+        bot,
+        "order",
+        order.id,
+        notify.order_caption(order, user, discount_code=dcode),
+        kb=notify.delivery_kb(order),
+    )
+    await call.answer("✅ اتمام پردازش ثبت شد. اکنون با ریپلای روی همین پیام، سفارش را تحویل دهید.")
+
+
+@router.callback_query(ReviewCb.filter((F.kind == "order") & (F.a == "fail")))
+async def fail_order_start(call: CallbackQuery, callback_data: ReviewCb, session: AsyncSession, state: FSMContext):
+    order = await session.get(Order, callback_data.id)
+    if not order or order.status not in (
+        OrderStatus.AWAITING_INFO,
+        OrderStatus.AWAITING_DELIVERY,
+        OrderStatus.PROCESSING,
+        OrderStatus.READY_TO_DELIVER,
+    ):
+        return await call.answer("این سفارش قابل لغو نیست.", show_alert=True)
+    await state.set_state(AdminStates.fail_reason)
+    await state.update_data(order_id=order.id)
+    await call.message.answer(
+        f"❌ دلیل عدم موفقیت / لغو سفارش #{order.id} را بنویسید\n"
+        "(کل مبلغ پرداختی به کیف پول کاربر در ربات برگردانده می‌شود):"
+    )
+    await call.answer()
+
+
+@router.message(AdminStates.fail_reason, F.text, ~F.text.in_(MENU_BUTTONS))
+async def fail_order_save(message: Message, session: AsyncSession, state: FSMContext, bot: Bot):
+    data = await state.get_data()
+    await state.clear()
+    order = await session.get(Order, data["order_id"])
+    if not order:
+        return await message.answer("سفارش پیدا نشد.")
+    reason = message.text.strip()
+    try:
+        refunded = await orders.fail_and_refund_to_wallet(session, order, reason)
+    except OrderStateError:
+        return await message.answer("وضعیت سفارش تغییر کرده و امکان لغو نیست.")
+
+    user = await session.get(User, order.user_id)
+    ulang = user.lang if user else "fa"
+    curr = order.currency or "TMN"
+    dcode = await notify.resolve_discount_code(session, order)
+    await notify.refresh_admin_messages(
+        session,
+        bot,
+        "order",
+        order.id,
+        notify.order_caption(order, user, discount_code=dcode),
+        kb=None,
+    )
+    try:
+        await bot.send_message(
+            order.user_id,
+            t(
+                "order_failed_refund_user",
+                ulang,
+                id=order.id,
+                title=html.escape(order.product_title),
+                reason=html.escape(reason),
+                amount=fmt_money(refunded, curr, ulang),
+            ),
+        )
+    except Exception:  # noqa: BLE001
+        pass
+    await message.answer(
+        f"❌ سفارش #{order.id} لغو شد و مبلغ {fmt_money(refunded, curr)} به کیف پول خریدار برگشت داده شد."
+    )
+
+
 # ---------------------------------------------------------------- request customer info revision
 @router.callback_query(ReviewCb.filter((F.kind == "order") & (F.a == "rev")))
 async def revision_start(call: CallbackQuery, callback_data: ReviewCb, session: AsyncSession, state: FSMContext):
     order = await session.get(Order, callback_data.id)
-    if not order or order.status != OrderStatus.AWAITING_DELIVERY or not order.requires_input:
+    if (
+        not order
+        or order.status not in (OrderStatus.AWAITING_DELIVERY, OrderStatus.PROCESSING, OrderStatus.READY_TO_DELIVER)
+        or not order.requires_input
+    ):
         return await call.answer("این سفارش در وضعیت درخواست اصلاح نیست.", show_alert=True)
     await state.set_state(AdminStates.revision_reason)
     await state.update_data(order_id=order.id)
@@ -253,7 +399,15 @@ async def revision_reason_text(message: Message, session: AsyncSession, state: F
     reason = message.text.strip()
     user = await session.get(User, order.user_id)
     ulang = user.lang if user else "fa"
-    await notify.refresh_admin_messages(session, bot, "order", order.id, notify.order_caption(order, user))
+    dcode = await notify.resolve_discount_code(session, order)
+    await notify.refresh_admin_messages(
+        session,
+        bot,
+        "order",
+        order.id,
+        notify.order_caption(order, user, discount_code=dcode),
+        kb=None,
+    )
     try:
         await prompt_customer_input(
             bot,
@@ -282,21 +436,58 @@ async def deliver_by_reply(message: Message, session: AsyncSession, bot: Bot):
     order = await session.get(Order, am.ref_id)
     if not order:
         raise SkipHandler()
-    if order.status != OrderStatus.AWAITING_DELIVERY:
+    if order.status == OrderStatus.AWAITING_DELIVERY:
+        await message.reply(
+            "❗️ ابتدا روی دکمه «⚙️ انتقال به در حال پردازش» و پس از انجام کار روی «✅ اتمام پردازش» بزنید، سپس برای تحویل ریپلای کنید."
+        )
+        return
+    if order.status == OrderStatus.PROCESSING:
+        await message.reply(
+            "❗️ سفارش در وضعیت «در حال پردازش» است؛ ابتدا روی دکمه «✅ اتمام پردازش» بزنید و سپس برای تحویل ریپلای کنید."
+        )
+        return
+    if order.status != OrderStatus.READY_TO_DELIVER:
         await message.reply(f"❗️ این سفارش در وضعیت «{notify.STATUS_FA.get(order.status, order.status)}» است و قابل تحویل نیست.")
         return
 
     subs = await orders.deliver(session, order)
     user = await session.get(User, order.user_id)
     ulang = user.lang if user else "fa"
-    await notify.refresh_admin_messages(session, bot, "order", order.id, notify.order_caption(order, user))
+    dcode = await notify.resolve_discount_code(session, order)
+    await notify.refresh_admin_messages(
+        session,
+        bot,
+        "order",
+        order.id,
+        notify.order_caption(order, user, discount_code=dcode),
+        kb=None,
+    )
 
     try:
         header = t("order_delivered_header", ulang, id=order.id, title=html.escape(order.product_title))
         if subs:
             header += f"\n{fmt_remaining(subs[0].expires_at, lang=ulang)}"
+        review_markup = (
+            InlineKeyboardMarkup(
+                inline_keyboard=[
+                    [
+                        InlineKeyboardButton(
+                            text=t("comment_Write_after_delivery_btn", ulang),
+                            callback_data=ShopCb(a="cadd", id=order.product_id).pack(),
+                        )
+                    ]
+                ]
+            )
+            if order.product_id
+            else None
+        )
         await bot.send_message(order.user_id, header)
-        await bot.copy_message(chat_id=order.user_id, from_chat_id=message.chat.id, message_id=message.message_id)
+        await bot.copy_message(
+            chat_id=order.user_id,
+            from_chat_id=message.chat.id,
+            message_id=message.message_id,
+            reply_markup=review_markup,
+        )
         await message.reply(f"✅ سفارش #{order.id} با موفقیت به کاربر ارسال شد و اشتراک ثبت گردید.")
     except Exception as e:  # noqa: BLE001
         await message.reply(f"⚠️ اشتراک ثبت شد اما ارسال پیام به کاربر خطا داد: {e}")

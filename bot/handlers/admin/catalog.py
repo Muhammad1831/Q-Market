@@ -1,17 +1,20 @@
+import asyncio
 import html
 import re
 
-from aiogram import F, Router
+from aiogram import Bot, F, Router
+from aiogram.exceptions import TelegramForbiddenError, TelegramRetryAfter
 from aiogram.fsm.context import FSMContext
-from aiogram.types import CallbackQuery, Message
+from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
 from aiogram.utils.keyboard import InlineKeyboardBuilder
-from sqlalchemy import select
+from sqlalchemy import delete, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from bot.db.models import FAQ, Category, Product
+from bot.db.models import FAQ, Category, CommentStatus, Product, ProductAlert, ProductComment, User
 from bot.handlers.admin import AdmCb
 from bot.handlers.admin.panel import edit_or_send, send_safe
-from bot.keyboards import MENU_BUTTONS
+from bot.i18n import t
+from bot.keyboards import MENU_BUTTONS, ShopCb
 from bot.states import AdminStates
 from bot.utils import fmt, fmt_cents, parse_int, parse_usd_cents
 
@@ -206,10 +209,30 @@ async def _prod_view(session: AsyncSession, prod_id: int):
         return None, None
     dur = f"{p.duration_days} روز" if p.duration_days else "دائمی"
     gift = "بله 🎁" if p.gift_allowed else "خیر"
-    active = "فعال ✅" if p.is_active else "غیرفعال 🚫"
+    active = "فعال ✅" if p.is_active else "غیرفعال (ناموجود) 🚫"
     req_info = html.escape(p.input_prompt) if (p.input_prompt or "").strip() else "ندارد"
     usd_info = f"{fmt_cents(p.price_usd_cents)} (دستی)" if p.price_usd_cents else "خودکار از نرخ تتر"
     has_en = any((getattr(p, k) or "").strip() for k in ("title_en", "description_en", "guide_en", "input_prompt_en"))
+    waiting_count = (
+        await session.scalar(select(func.count(ProductAlert.id)).where(ProductAlert.product_id == p.id)) or 0
+    )
+    approved_cmts = (
+        await session.scalar(
+            select(func.count(ProductComment.id)).where(
+                ProductComment.product_id == p.id, ProductComment.status == CommentStatus.APPROVED
+            )
+        )
+        or 0
+    )
+    pending_cmts = (
+        await session.scalar(
+            select(func.count(ProductComment.id)).where(
+                ProductComment.product_id == p.id, ProductComment.status == CommentStatus.PENDING
+            )
+        )
+        or 0
+    )
+    cmt_summary = f"{approved_cmts} منتشرشده" + (f" ({pending_cmts} در انتظار تایید)" if pending_cmts else "")
     text = (
         f"🛒 <b>{html.escape(p.title)}</b>\n\n"
         f"💰 قیمت تومانی: <b>{fmt(p.price)}</b> تومان\n"
@@ -217,11 +240,19 @@ async def _prod_view(session: AsyncSession, prod_id: int):
         f"🌐 ترجمه انگلیسی: {'ثبت شده ✅' if has_en else 'ندارد (Fallback به فارسی)'}\n"
         f"⏱ مدت: {dur} | 🎁 هدیه: {gift}\n"
         f"وضعیت: {active} | ترتیب: {p.sort_order}\n"
+        f"🔔 منتظران موجود شدن: <b>{waiting_count}</b> نفر | 💬 نظرات: <b>{cmt_summary}</b>\n"
         f"📝 اطلاعات درخواستی از خریدار: <b>{req_info}</b>\n\n"
         f"📄 توضیحات:\n{_preview_snippet(p.description)}\n\n"
         f"📖 راهنما:\n{_preview_snippet(p.guide)}"
     )
     b = InlineKeyboardBuilder()
+    top_rows: list[int] = []
+    if p.is_active and waiting_count > 0:
+        b.button(
+            text=f"📣 اطلاع‌رسانی موجود شدن ({waiting_count} نفر)",
+            callback_data=AdmCb(s="prod", a="notify", id=p.id),
+        )
+        top_rows.append(1)
     b.button(text="✏️ نام", callback_data=AdmCb(s="prod", a="edit", id=p.id, extra="title"))
     b.button(text="💰 قیمت (تومان)", callback_data=AdmCb(s="prod", a="edit", id=p.id, extra="price"))
     b.button(text="💵 قیمت دلاری ($)", callback_data=AdmCb(s="prod", a="edit", id=p.id, extra="price_usd"))
@@ -232,11 +263,15 @@ async def _prod_view(session: AsyncSession, prod_id: int):
     b.button(text="🔢 ترتیب", callback_data=AdmCb(s="prod", a="edit", id=p.id, extra="sort_order"))
     b.button(text="📝 اطلاعات خریدار", callback_data=AdmCb(s="prod", a="edit", id=p.id, extra="input_prompt"))
     b.button(text="🎁 تغییر مجوز هدیه", callback_data=AdmCb(s="prod", a="tgift", id=p.id))
-    b.button(text="🚫 غیرفعال" if p.is_active else "✅ فعال‌سازی", callback_data=AdmCb(s="prod", a="tact", id=p.id))
+    b.button(text="🚫 غیرفعال (ناموجود)" if p.is_active else "✅ فعال‌سازی (موجود)", callback_data=AdmCb(s="prod", a="tact", id=p.id))
     b.button(text="❓ FAQ محصول", callback_data=AdmCb(s="faq", a="prod", id=p.id))
+    b.button(
+        text=f"💬 نظرات محصول ({approved_cmts + pending_cmts})",
+        callback_data=AdmCb(s="cmt", a="prod", id=p.id, extra="0"),
+    )
     b.button(text="🗑 حذف محصول", callback_data=AdmCb(s="prod", a="del", id=p.id))
     b.button(text="🔙 بازگشت به دسته", callback_data=AdmCb(s="cat", a="view", id=p.category_id))
-    b.adjust(2, 2, 2, 2, 1, 2, 1, 1, 1)
+    b.adjust(*top_rows, 2, 2, 2, 2, 1, 2, 2, 1, 1)
     return text, b.as_markup()
 
 
@@ -444,12 +479,77 @@ async def prod_toggle(call: CallbackQuery, callback_data: AdmCb, session: AsyncS
         return await call.answer()
     if callback_data.a == "tgift":
         p.gift_allowed = not p.gift_allowed
-    else:
-        p.is_active = not p.is_active
+        await session.flush()
+        text, kb = await _prod_view(session, p.id)
+        await edit_or_send(call, text, kb)
+        return await call.answer("به‌روزرسانی شد.")
+
+    p.is_active = not p.is_active
     await session.flush()
+    waiting_count = (
+        await session.scalar(select(func.count(ProductAlert.id)).where(ProductAlert.product_id == p.id)) or 0
+    )
     text, kb = await _prod_view(session, p.id)
     await edit_or_send(call, text, kb)
-    await call.answer("به‌روزرسانی شد.")
+    if p.is_active and waiting_count > 0:
+        await call.answer(
+            f"✅ محصول فعال شد! {waiting_count} نفر در لیست انتظار هستند؛ برای ارسال پیام موجود شدن روی دکمه بالای صفحه بزنید.",
+            show_alert=True,
+        )
+    else:
+        await call.answer("به‌روزرسانی شد.")
+
+
+@router.callback_query(AdmCb.filter((F.s == "prod") & (F.a == "notify")))
+async def prod_notify_stock(call: CallbackQuery, callback_data: AdmCb, session: AsyncSession, bot: Bot):
+    p = await session.get(Product, callback_data.id)
+    if not p or not p.is_active:
+        return await call.answer("ابتدا باید محصول فعال باشد.", show_alert=True)
+    alerts = (await session.scalars(select(ProductAlert).where(ProductAlert.product_id == p.id))).all()
+    if not alerts:
+        text, kb = await _prod_view(session, p.id)
+        if text:
+            await edit_or_send(call, text, kb)
+        return await call.answer("کسی در لیست انتظار این محصول نیست.", show_alert=True)
+
+    await call.answer("در حال ارسال اعلان به کاربران منتظر...")
+    uids = [a.user_id for a in alerts]
+    await session.execute(delete(ProductAlert).where(ProductAlert.product_id == p.id))
+    await session.commit()
+
+    ok = fail = 0
+    for uid in uids:
+        u = await session.get(User, uid)
+        if u and u.is_banned:
+            continue
+        ulang = u.lang if u else "fa"
+        msg_text = t("stock_back_in_stock_msg", ulang, title=html.escape(p.t_title(ulang)))
+        buy_kb = InlineKeyboardMarkup(
+            inline_keyboard=[
+                [InlineKeyboardButton(text=t("stock_buy_now_btn", ulang), callback_data=ShopCb(a="prod", id=p.id).pack())]
+            ]
+        )
+        try:
+            await bot.send_message(uid, msg_text, reply_markup=buy_kb)
+            ok += 1
+        except TelegramRetryAfter as e:
+            await asyncio.sleep(e.retry_after + 0.5)
+            try:
+                await bot.send_message(uid, msg_text, reply_markup=buy_kb)
+                ok += 1
+            except Exception:  # noqa: BLE001
+                fail += 1
+        except TelegramForbiddenError:
+            if u:
+                u.blocked_bot = True
+            fail += 1
+        except Exception:  # noqa: BLE001
+            fail += 1
+        await asyncio.sleep(0.04)
+
+    text, kb = await _prod_view(session, p.id)
+    if text:
+        await edit_or_send(call, f"✅ اعلان موجود شدن ارسال شد (موفق: {ok} | ناموفق: {fail})\n\n{text}", kb)
 
 
 @router.callback_query(AdmCb.filter((F.s == "prod") & (F.a == "del")))
@@ -547,3 +647,132 @@ async def faq_del(call: CallbackQuery, callback_data: AdmCb, session: AsyncSessi
     text, kb = await _faq_list_view(session, scope, int(tid))
     await edit_or_send(call, text, kb)
     await call.answer("حذف شد.")
+
+
+# ================================================================ PRODUCT COMMENTS (MODERATION)
+ADMIN_CMTS_PER_PAGE = 6
+
+
+async def _admin_comments_view(session: AsyncSession, prod_id: int, page: int = 0):
+    p = await session.get(Product, prod_id)
+    if not p:
+        return None, None
+    page = max(page, 0)
+    total = (
+        await session.scalar(select(func.count(ProductComment.id)).where(ProductComment.product_id == prod_id)) or 0
+    )
+    rows = (
+        await session.scalars(
+            select(ProductComment)
+            .where(ProductComment.product_id == prod_id)
+            .order_by(ProductComment.id.desc())
+            .offset(page * ADMIN_CMTS_PER_PAGE)
+            .limit(ADMIN_CMTS_PER_PAGE)
+        )
+    ).all()
+
+    lines = [f"💬 <b>مدیریت نظرات — {html.escape(p.title)}</b>", ""]
+    b = InlineKeyboardBuilder()
+    row_sizes: list[int] = []
+    if not rows:
+        lines.append("نظری برای این محصول ثبت نشده است.")
+    for c in rows:
+        badge = "✅ منتشرشده" if c.status == CommentStatus.APPROVED else "⏳ در انتظار تایید"
+        dt_str = c.created_at.strftime("%Y-%m-%d") if c.created_at else ""
+        lines.append(
+            f"<b>#{c.id}</b> [{badge}] — 👤 {html.escape(c.author_name)} (<code>{c.user_id}</code>) | {dt_str}\n"
+            f"{html.escape(c.text)}\n"
+        )
+        ctx = f"list_{prod_id}_{page}"
+        if c.status == CommentStatus.PENDING:
+            b.button(text=f"✅ تایید #{c.id}", callback_data=AdmCb(s="cmt", a="ok", id=c.id, extra=ctx))
+            b.button(text=f"🗑 حذف #{c.id}", callback_data=AdmCb(s="cmt", a="del", id=c.id, extra=ctx))
+            row_sizes.append(2)
+        else:
+            b.button(text=f"🗑 حذف نظر #{c.id}", callback_data=AdmCb(s="cmt", a="del", id=c.id, extra=ctx))
+            row_sizes.append(1)
+
+    nav = 0
+    if page > 0:
+        b.button(text="⬅️ قبلی", callback_data=AdmCb(s="cmt", a="prod", id=prod_id, extra=str(page - 1)))
+        nav += 1
+    if (page + 1) * ADMIN_CMTS_PER_PAGE < total:
+        b.button(text="بعدی ➡️", callback_data=AdmCb(s="cmt", a="prod", id=prod_id, extra=str(page + 1)))
+        nav += 1
+    if nav:
+        row_sizes.append(nav)
+
+    b.button(text="🔙 بازگشت به محصول", callback_data=AdmCb(s="prod", a="view", id=prod_id))
+    row_sizes.append(1)
+    b.adjust(*row_sizes)
+    return "\n".join(lines), b.as_markup()
+
+
+@router.callback_query(AdmCb.filter((F.s == "cmt") & (F.a == "prod")))
+async def admin_prod_comments(call: CallbackQuery, callback_data: AdmCb, session: AsyncSession, state: FSMContext):
+    await state.clear()
+    page = parse_int(callback_data.extra) or 0
+    text, kb = await _admin_comments_view(session, callback_data.id, page)
+    if not text:
+        return await call.answer("محصول پیدا نشد.", show_alert=True)
+    await edit_or_send(call, text, kb)
+    await call.answer()
+
+
+@router.callback_query(AdmCb.filter((F.s == "cmt") & (F.a == "ok")))
+async def admin_comment_approve(call: CallbackQuery, callback_data: AdmCb, session: AsyncSession, bot: Bot):
+    cmt = await session.get(ProductComment, callback_data.id)
+    if not cmt:
+        return await call.answer("این نظر پیدا نشد یا قبلاً حذف شده است.", show_alert=True)
+    was_pending = cmt.status != CommentStatus.APPROVED
+    cmt.status = CommentStatus.APPROVED
+    await session.flush()
+
+    p = await session.get(Product, cmt.product_id)
+    if was_pending and p:
+        u = await session.get(User, cmt.user_id)
+        ulang = u.lang if u else "fa"
+        try:
+            await bot.send_message(
+                cmt.user_id,
+                t("comment_approved_user", ulang, title=html.escape(p.t_title(ulang))),
+            )
+        except Exception:  # noqa: BLE001
+            pass
+
+    if callback_data.extra.startswith("list_"):
+        _, pid_s, page_s = callback_data.extra.split("_", 2)
+        text, kb = await _admin_comments_view(session, int(pid_s), int(page_s))
+        if text:
+            await edit_or_send(call, text, kb)
+    else:
+        del_kb = InlineKeyboardMarkup(
+            inline_keyboard=[
+                [
+                    InlineKeyboardButton(
+                        text="🗑 حذف این نظر",
+                        callback_data=AdmCb(s="cmt", a="del", id=cmt.id, extra="notif").pack(),
+                    )
+                ]
+            ]
+        )
+        await edit_or_send(call, (call.message.html_text or "") + "\n\n✅ <b>تایید و منتشر شد.</b>", del_kb)
+    await call.answer("✅ نظر تایید و منتشر شد.")
+
+
+@router.callback_query(AdmCb.filter((F.s == "cmt") & (F.a == "del")))
+async def admin_comment_delete(call: CallbackQuery, callback_data: AdmCb, session: AsyncSession):
+    cmt = await session.get(ProductComment, callback_data.id)
+    prod_id = cmt.product_id if cmt else 0
+    if cmt:
+        await session.delete(cmt)
+        await session.flush()
+
+    if callback_data.extra.startswith("list_"):
+        _, pid_s, page_s = callback_data.extra.split("_", 2)
+        text, kb = await _admin_comments_view(session, int(pid_s or prod_id), int(page_s))
+        if text:
+            await edit_or_send(call, text, kb)
+    else:
+        await edit_or_send(call, (call.message.html_text or "💬 نظر") + "\n\n🗑 <b>این نظر حذف شد.</b>", None)
+    await call.answer("🗑 نظر حذف شد.")

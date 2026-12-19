@@ -7,10 +7,21 @@ from aiogram.fsm.context import FSMContext
 from aiogram.fsm.storage.base import BaseStorage, StorageKey
 from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
 from aiogram.utils.keyboard import InlineKeyboardBuilder
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from bot.db.models import FAQ, Category, Order, OrderStatus, Product, Subscription, User
+from bot.db.models import (
+    FAQ,
+    Category,
+    CommentStatus,
+    Order,
+    OrderStatus,
+    Product,
+    ProductAlert,
+    ProductComment,
+    Subscription,
+    User,
+)
 from bot.handlers.admin.panel import send_safe
 from bot.i18n import t
 from bot.keyboards import InfoCb, InvCb, MENU_BUTTONS, SHOP_BTNS, ShopCb, SubCb
@@ -92,14 +103,18 @@ async def shop_cat(call: CallbackQuery, callback_data: ShopCb, session: AsyncSes
         return await call.answer(t("cat_unavailable", lang), show_alert=True)
     prods = (
         await session.scalars(
-            select(Product).where(Product.category_id == cat.id, Product.is_active).order_by(Product.sort_order, Product.id)
+            select(Product).where(Product.category_id == cat.id).order_by(Product.sort_order, Product.id)
         )
     ).all()
     rate = await rates.get_rate(session) if lang == "en" else 0
     b = InlineKeyboardBuilder()
     for p in prods:
-        short_price = _format_product_price(p, lang, rate) if lang == "en" else f"{fmt(p.price)} ت"
-        b.button(text=f"{p.t_title(lang)} — {short_price}", callback_data=ShopCb(a="prod", id=p.id))
+        if p.is_active:
+            short_price = _format_product_price(p, lang, rate) if lang == "en" else f"{fmt(p.price)} ت"
+            label = f"{p.t_title(lang)} — {short_price}"
+        else:
+            label = f"{p.t_title(lang)} ({t('out_of_stock_tag', lang)})"
+        b.button(text=label, callback_data=ShopCb(a="prod", id=p.id))
     b.button(text=t("back_btn", lang), callback_data=ShopCb(a="cats"))
     b.adjust(1)
     text = t("cat_header", lang, title=html.escape(cat.t_title(lang)))
@@ -118,21 +133,53 @@ def product_text(p: Product, lang: str, usdt_rate: int) -> str:
         t("prod_price_line", lang, price=_format_product_price(p, lang, usdt_rate)),
         t("prod_duration_line", lang, duration=duration_text(p.duration_days, lang)),
     ]
-    if p.gift_allowed:
-        lines.append(t("prod_gift_allowed", lang))
-    if (p.input_prompt or "").strip():
-        lines.append(t("prod_requires_info", lang))
+    if not p.is_active:
+        lines.append(t("prod_out_of_stock_line", lang))
+    else:
+        if p.gift_allowed:
+            lines.append(t("prod_gift_allowed", lang))
+        if (p.input_prompt or "").strip():
+            lines.append(t("prod_requires_info", lang))
     return "\n".join(lines)
 
 
-def product_kb(p: Product, lang: str) -> InlineKeyboardMarkup:
+def product_kb(
+    p: Product,
+    lang: str,
+    *,
+    has_alert: bool = False,
+    comments_count: int = 0,
+) -> InlineKeyboardMarkup:
     b = InlineKeyboardBuilder()
-    b.button(text=t("order_btn", lang), callback_data=ShopCb(a="order", id=p.id))
+    if p.is_active:
+        b.button(text=t("order_btn", lang), callback_data=ShopCb(a="order", id=p.id))
+    else:
+        alert_key = "stock_alert_off_btn" if has_alert else "stock_alert_on_btn"
+        b.button(text=t(alert_key, lang), callback_data=ShopCb(a="alrt", id=p.id))
     b.button(text=t("guide_btn", lang), callback_data=ShopCb(a="guide", id=p.id))
     b.button(text=t("pfaq_btn", lang), callback_data=ShopCb(a="pfaq", id=p.id))
+    b.button(text=t("comments_btn", lang, count=comments_count), callback_data=ShopCb(a="cmts", id=p.id, n=0))
     b.button(text=t("back_btn", lang), callback_data=ShopCb(a="cat", id=p.category_id))
-    b.adjust(1, 2, 1)
+    b.adjust(1, 2, 1, 1)
     return b.as_markup()
+
+
+async def _prod_card_meta(session: AsyncSession, prod_id: int, user_id: int) -> tuple[bool, int]:
+    has_alert = bool(
+        await session.scalar(
+            select(ProductAlert.id).where(ProductAlert.product_id == prod_id, ProductAlert.user_id == user_id)
+        )
+    )
+    comments_count = (
+        await session.scalar(
+            select(func.count(ProductComment.id)).where(
+                ProductComment.product_id == prod_id,
+                ProductComment.status == CommentStatus.APPROVED,
+            )
+        )
+        or 0
+    )
+    return has_alert, comments_count
 
 
 @router.callback_query(ShopCb.filter(F.a == "prod"))
@@ -140,11 +187,56 @@ async def shop_prod(call: CallbackQuery, callback_data: ShopCb, session: AsyncSe
     await state.clear()
     lang = user.lang
     p = await session.get(Product, callback_data.id)
-    if not p or not p.is_active:
-        return await call.answer(t("prod_unavailable", lang), show_alert=True)
+    if not p:
+        return await call.answer(t("prod_not_found", lang), show_alert=True)
+    cat = await session.get(Category, p.category_id)
+    if cat and not cat.is_active:
+        return await call.answer(t("cat_unavailable", lang), show_alert=True)
     rate = await rates.get_rate(session) if lang == "en" else 0
-    await safe_edit(call, product_text(p, lang, rate), product_kb(p, lang))
+    has_alert, cmts_cnt = await _prod_card_meta(session, p.id, user.id)
+    await safe_edit(
+        call,
+        product_text(p, lang, rate),
+        product_kb(p, lang, has_alert=has_alert, comments_count=cmts_cnt),
+    )
     await call.answer()
+
+
+@router.callback_query(ShopCb.filter(F.a == "alrt"))
+async def shop_stock_alert(call: CallbackQuery, callback_data: ShopCb, session: AsyncSession, user: User):
+    lang = user.lang
+    p = await session.get(Product, callback_data.id)
+    if not p:
+        return await call.answer(t("prod_not_found", lang), show_alert=True)
+    rate = await rates.get_rate(session) if lang == "en" else 0
+    if p.is_active:
+        _, cmts_cnt = await _prod_card_meta(session, p.id, user.id)
+        await safe_edit(call, product_text(p, lang, rate), product_kb(p, lang, has_alert=False, comments_count=cmts_cnt))
+        return await call.answer(t("stock_alert_already_active", lang), show_alert=True)
+
+    existing = await session.scalar(
+        select(ProductAlert).where(ProductAlert.product_id == p.id, ProductAlert.user_id == user.id)
+    )
+    if existing:
+        await session.delete(existing)
+        await session.flush()
+        has_alert = False
+        toast = t("stock_alert_removed", lang)
+        alert_modal = False
+    else:
+        session.add(ProductAlert(product_id=p.id, user_id=user.id))
+        await session.flush()
+        has_alert = True
+        toast = t("stock_alert_added", lang)
+        alert_modal = True
+
+    _, cmts_cnt = await _prod_card_meta(session, p.id, user.id)
+    await safe_edit(
+        call,
+        product_text(p, lang, rate),
+        product_kb(p, lang, has_alert=has_alert, comments_count=cmts_cnt),
+    )
+    await call.answer(toast, show_alert=alert_modal)
 
 
 @router.callback_query(ShopCb.filter(F.a == "guide"))
@@ -233,7 +325,10 @@ async def show_invoice(target: Message, session: AsyncSession, order: Order, use
         t("inv_subtotal", lang, amount=fmt_money(order.subtotal, curr, lang)),
     ]
     if order.discount_amount:
-        lines.append(t("inv_discount", lang, amount=fmt_money(order.discount_amount, curr, lang)))
+        disc_line = t("inv_discount", lang, amount=fmt_money(order.discount_amount, curr, lang))
+        if order.discount_code:
+            disc_line += f" (<code>{html.escape(order.discount_code)}</code>)"
+        lines.append(disc_line)
     lines.append(t("inv_payable", lang, amount=fmt_money(order.payable, curr, lang)))
     lines.append("")
     if split.gift:
@@ -331,7 +426,7 @@ async def inv_discount_text(message: Message, session: AsyncSession, user: User,
     if err:
         await message.answer(err)
     else:
-        order.discount_id, order.discount_amount = d.id, amount
+        order.discount_id, order.discount_code, order.discount_amount = d.id, d.code, amount
         await session.flush()
         await message.answer(t("disc_applied", lang, amount=fmt_money(amount, curr, lang)))
     await show_invoice(message, session, order, user)
@@ -342,7 +437,7 @@ async def inv_rm_discount(call: CallbackQuery, callback_data: InvCb, session: As
     order = await _get_own_order(session, user, callback_data.id)
     if not order or order.status != OrderStatus.DRAFT:
         return await call.answer(t("inv_invalid", user.lang), show_alert=True)
-    order.discount_id, order.discount_amount = None, 0
+    order.discount_id, order.discount_code, order.discount_amount = None, None, 0
     await session.flush()
     await show_invoice(call.message, session, order, user, edit=True)
     await call.answer()
@@ -385,8 +480,8 @@ async def inv_pay(call: CallbackQuery, callback_data: InvCb, session: AsyncSessi
 
     if expected_price != order.unit_price:
         order.unit_price = expected_price
-        if order.discount_id:
-            order.discount_id, order.discount_amount = None, 0
+        if order.discount_id or order.discount_code:
+            order.discount_id, order.discount_code, order.discount_amount = None, None, 0
         await session.flush()
         await call.answer(t("price_changed", lang), show_alert=True)
         return await show_invoice(call.message, session, order, user, edit=True)
@@ -447,10 +542,17 @@ async def renew(call: CallbackQuery, callback_data: SubCb, session: AsyncSession
     if not sub or sub.user_id != user.id or not sub.product_id:
         return await call.answer(t("renew_unavailable", lang), show_alert=True)
     p = await session.get(Product, sub.product_id)
-    if not p or not p.is_active:
+    if not p:
         return await call.answer(t("renew_out_of_stock", lang), show_alert=True)
     await state.clear()
     rate = await rates.get_rate(session) if lang == "en" else 0
+    if not p.is_active:
+        has_alert, cmts_cnt = await _prod_card_meta(session, p.id, user.id)
+        await call.message.answer(
+            product_text(p, lang, rate),
+            reply_markup=product_kb(p, lang, has_alert=has_alert, comments_count=cmts_cnt),
+        )
+        return await call.answer(t("prod_unavailable", lang), show_alert=True)
     try:
         order = await orders.create_draft(session, user, p, 1, renew_of=sub.id, usdt_rate=rate)
     except orders.PriceUnavailableError:
@@ -595,3 +697,181 @@ async def customer_info_receive(message: Message, session: AsyncSession, user: U
 @router.message(ShopStates.customer_info, ~F.text.in_(MENU_BUTTONS))
 async def customer_info_invalid(message: Message, user: User):
     await message.answer(t("info_text_only", user.lang))
+
+
+# ---------------------------------------------------------------- product comments (verified buyers)
+COMMENTS_PER_PAGE = 5
+
+
+def _safe_author_name(user: User) -> str:
+    raw = re.sub(r"@\S+", "", (user.full_name or "")).strip()
+    if not raw:
+        return "خریدار" if user.lang != "en" else "Verified Buyer"
+    first = raw.split()[0][:32].strip()
+    return first or ("خریدار" if user.lang != "en" else "Verified Buyer")
+
+
+async def _buyer_comment_state(
+    session: AsyncSession,
+    product_id: int,
+    user_id: int,
+) -> tuple[bool, ProductComment | None]:
+    has_delivered = bool(
+        await session.scalar(
+            select(Order.id)
+            .where(
+                Order.user_id == user_id,
+                Order.product_id == product_id,
+                Order.status == OrderStatus.DELIVERED,
+            )
+            .limit(1)
+        )
+    )
+    existing = await session.scalar(
+        select(ProductComment)
+        .where(ProductComment.product_id == product_id, ProductComment.user_id == user_id)
+        .limit(1)
+    )
+    return has_delivered, existing
+
+
+@router.callback_query(ShopCb.filter(F.a == "cmts"))
+async def shop_comments(call: CallbackQuery, callback_data: ShopCb, session: AsyncSession, user: User, state: FSMContext):
+    await state.clear()
+    lang = user.lang
+    p = await session.get(Product, callback_data.id)
+    if not p:
+        return await call.answer(t("prod_not_found", lang), show_alert=True)
+
+    page = max(callback_data.n, 0)
+    total = (
+        await session.scalar(
+            select(func.count(ProductComment.id)).where(
+                ProductComment.product_id == p.id,
+                ProductComment.status == CommentStatus.APPROVED,
+            )
+        )
+        or 0
+    )
+    rows = (
+        await session.scalars(
+            select(ProductComment)
+            .where(ProductComment.product_id == p.id, ProductComment.status == CommentStatus.APPROVED)
+            .order_by(ProductComment.id.desc())
+            .offset(page * COMMENTS_PER_PAGE)
+            .limit(COMMENTS_PER_PAGE)
+        )
+    ).all()
+
+    has_delivered, existing = await _buyer_comment_state(session, p.id, user.id)
+    lines = [t("comments_header", lang, title=html.escape(p.t_title(lang))), ""]
+    if not rows:
+        lines.append(t("comments_empty", lang))
+    for c in rows:
+        dt_str = c.created_at.strftime("%Y-%m-%d") if c.created_at else ""
+        lines.append(f"👤 <b>{html.escape(c.author_name)}</b>  <i>({dt_str})</i>\n{html.escape(c.text)}")
+        lines.append("")
+    if existing and existing.status == CommentStatus.PENDING:
+        lines.append(t("comment_pending_note", lang))
+
+    kb_rows: list[list[InlineKeyboardButton]] = []
+    nav_row: list[InlineKeyboardButton] = []
+    if page > 0:
+        nav_row.append(
+            InlineKeyboardButton(text=t("prev_page_btn", lang), callback_data=ShopCb(a="cmts", id=p.id, n=page - 1).pack())
+        )
+    if (page + 1) * COMMENTS_PER_PAGE < total:
+        nav_row.append(
+            InlineKeyboardButton(text=t("next_page_btn", lang), callback_data=ShopCb(a="cmts", id=p.id, n=page + 1).pack())
+        )
+    if nav_row:
+        kb_rows.append(nav_row)
+    if has_delivered and existing is None:
+        kb_rows.append(
+            [InlineKeyboardButton(text=t("comment_write_btn", lang), callback_data=ShopCb(a="cadd", id=p.id).pack())]
+        )
+    kb_rows.append([InlineKeyboardButton(text=t("back_btn", lang), callback_data=ShopCb(a="prod", id=p.id).pack())])
+
+    await safe_edit(call, "\n".join(lines).strip(), InlineKeyboardMarkup(inline_keyboard=kb_rows))
+    await call.answer()
+
+
+@router.callback_query(ShopCb.filter(F.a == "cadd"))
+async def shop_comment_start(call: CallbackQuery, callback_data: ShopCb, session: AsyncSession, user: User, state: FSMContext):
+    lang = user.lang
+    p = await session.get(Product, callback_data.id)
+    if not p:
+        return await call.answer(t("prod_not_found", lang), show_alert=True)
+    has_delivered, existing = await _buyer_comment_state(session, p.id, user.id)
+    if not has_delivered:
+        return await call.answer(t("comment_only_buyers", lang), show_alert=True)
+    if existing is not None:
+        return await call.answer(t("comment_already_exists", lang), show_alert=True)
+
+    await state.set_state(ShopStates.comment)
+    await state.update_data(product_id=p.id)
+    await call.message.answer(t("comment_prompt", lang, title=html.escape(p.t_title(lang))))
+    await call.answer()
+
+
+@router.message(ShopStates.comment, F.text, ~F.text.in_(MENU_BUTTONS))
+async def shop_comment_save(message: Message, session: AsyncSession, user: User, state: FSMContext, bot: Bot):
+    from bot.handlers.admin import AdmCb
+
+    lang = user.lang
+    val = message.text.strip()
+    if not val:
+        return await message.answer(t("info_empty_err", lang))
+    if len(val) > 1000:
+        return await message.answer(t("comment_too_long", lang))
+
+    data = await state.get_data()
+    p = await session.get(Product, data.get("product_id", 0))
+    await state.clear()
+    if not p:
+        return await message.answer(t("prod_not_found", lang))
+
+    has_delivered, existing = await _buyer_comment_state(session, p.id, user.id)
+    if not has_delivered:
+        return await message.answer(t("comment_only_buyers", lang))
+    if existing is not None:
+        return await message.answer(t("comment_already_exists", lang))
+
+    cmt = ProductComment(
+        product_id=p.id,
+        user_id=user.id,
+        author_name=_safe_author_name(user),
+        text=val,
+        status=CommentStatus.PENDING,
+    )
+    session.add(cmt)
+    await session.flush()
+
+    await message.answer(t("comment_submitted", lang))
+
+    admin_text = (
+        f"💬 <b>نظر جدید در انتظار تایید #{cmt.id}</b>\n"
+        f"{notify.user_line(user)}\n"
+        f"🛒 محصول: <b>{html.escape(p.title)}</b>\n"
+        f"نام نمایشی عمومی: <b>{html.escape(cmt.author_name)}</b>\n\n"
+        f"📝 متن نظر:\n{html.escape(cmt.text)}"
+    )
+    admin_kb = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text="✅ تایید و انتشار",
+                    callback_data=AdmCb(s="cmt", a="ok", id=cmt.id, extra="notif").pack(),
+                ),
+                InlineKeyboardButton(
+                    text="🗑 حذف نظر",
+                    callback_data=AdmCb(s="cmt", a="del", id=cmt.id, extra="notif").pack(),
+                ),
+            ]
+        ]
+    )
+    for aid in await notify.get_admin_chat_ids(session):
+        try:
+            await bot.send_message(aid, admin_text, reply_markup=admin_kb)
+        except Exception:  # noqa: BLE001
+            pass

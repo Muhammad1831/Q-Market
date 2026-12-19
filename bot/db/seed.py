@@ -39,6 +39,7 @@ DEFAULTS: dict[str, str] = {
     "referral_cap": "10",
     "referral_min_invites": "0",
     "order_expire_hours": "24",
+    "sub_reminder_days": "3",
 
     # --- dollar rate cache ---
     "usdt_rate": "0",
@@ -81,10 +82,18 @@ EDITABLE_GROUPS: dict[str, dict[str, str]] = {
         "referral_cap": "سقف دعوت موفق",
         "referral_min_invites": "حداقل دعوت موفق برای مصرف هدیه (0 = بدون شرط)",
         "order_expire_hours": "مهلت ارسال فیش/رسید (ساعت)",
+        "sub_reminder_days": "یادآوری انقضای اشتراک (چند روز مانده؛ 0 = غیرفعال)",
     },
 }
 
 EDITABLE: dict[str, str] = {k: v for grp in EDITABLE_GROUPS.values() for k, v in grp.items()}
 
-NUMERIC_KEYS = {"min_topup", "referral_reward", "referral_cap", "referral_min_invites", "order_expire_hours"}
+NUMERIC_KEYS = {
+    "min_topup",
+    "referral_reward",
+    "referral_cap",
+    "referral_min_invites",
+    "order_expire_hours",
+    "sub_reminder_days",
+}
 USD_KEYS = {"min_topup_usd", "referral_reward_usd"}

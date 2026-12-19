@@ -74,6 +74,12 @@ async def test_deliver_creates_subscriptions(session, make_user, make_product):
     p = await make_product(days=30)
     o = await orders.create_draft(session, u, p, 2)
     await orders.pay(session, u, o, True)
+    with pytest.raises(orders.OrderStateError):
+        await orders.deliver(session, o)
+    await orders.start_processing(session, o)
+    with pytest.raises(orders.OrderStateError):
+        await orders.deliver(session, o)
+    await orders.finish_processing(session, o)
     now = datetime(2026, 1, 1)
     subs = await orders.deliver(session, o, now=now)
     assert len(subs) == 2
@@ -86,6 +92,8 @@ async def test_lifetime_product(session, make_user, make_product):
     p = await make_product(days=None)
     o = await orders.create_draft(session, u, p, 1)
     await orders.pay(session, u, o, True)
+    await orders.start_processing(session, o)
+    await orders.finish_processing(session, o)
     subs = await orders.deliver(session, o)
     assert subs[0].expires_at is None
 
@@ -95,10 +103,14 @@ async def test_renewal_extends_existing(session, make_user, make_product):
     p = await make_product(days=30)
     o = await orders.create_draft(session, u, p, 1)
     await orders.pay(session, u, o, True)
+    await orders.start_processing(session, o)
+    await orders.finish_processing(session, o)
     now = datetime(2026, 1, 1)
     sub = (await orders.deliver(session, o, now=now))[0]
     o2 = await orders.create_draft(session, u, p, 1, renew_of=sub.id)
     await orders.pay(session, u, o2, True)
+    await orders.start_processing(session, o2)
+    await orders.finish_processing(session, o2)
     subs = await orders.deliver(session, o2, now=now + timedelta(days=10))
     assert subs[0].id == sub.id
     assert sub.expires_at == now + timedelta(days=60)

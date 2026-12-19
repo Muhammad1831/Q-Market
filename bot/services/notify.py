@@ -10,7 +10,7 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from bot.config import get_settings
-from bot.db.models import AdminMessage, Order, OrderStatus, TopUp, User
+from bot.db.models import AdminMessage, Discount, Order, OrderStatus, TopUp, User
 from bot.utils import fmt_money
 
 log = logging.getLogger(__name__)
@@ -18,17 +18,19 @@ log = logging.getLogger(__name__)
 
 class ReviewCb(CallbackData, prefix="rv"):
     kind: str  # order | topup
-    a: str  # ok | no | rev
+    a: str  # ok | no | rev | proc | done | fail
     id: int
 
 
 STATUS_FA = {
     OrderStatus.AWAITING_APPROVAL: "⏳ در انتظار تایید فیش",
     OrderStatus.AWAITING_INFO: "📝 فیش تایید شد — منتظر ارسال اطلاعات توسط کاربر",
-    OrderStatus.AWAITING_DELIVERY: "📬 پرداخت شده — برای تحویل روی همین پیام ریپلای بزنید",
+    OrderStatus.AWAITING_DELIVERY: "📥 آماده پردازش — ابتدا دکمه «⚙️ انتقال به در حال پردازش» را بزنید",
+    OrderStatus.PROCESSING: "⚙️ در حال پردازش — پس از انجام کار، دکمه «✅ اتمام پردازش» را بزنید",
+    OrderStatus.READY_TO_DELIVER: "📬 اتمام پردازش — اکنون برای تحویل، پیام اکانت را روی همین پیام ریپلای بزنید",
     OrderStatus.DELIVERED: "✅ تحویل داده شد",
     OrderStatus.REJECTED: "❌ رد شد",
-    OrderStatus.CANCELLED: "🚫 لغو شد",
+    OrderStatus.CANCELLED: "🚫 لغو شد (عودت به کیف پول)",
     OrderStatus.EXPIRED: "⌛️ منقضی شد",
 }
 
@@ -39,23 +41,37 @@ TOPUP_STATUS_FA = {
 }
 
 
-def user_line(user: User) -> str:
+def user_line(user: User | None) -> str:
+    if not user:
+        return "👤 —"
     uname = f"@{user.username}" if user.username else "—"
     lang_badge = "🇬🇧 EN" if user.lang == "en" else "🇮🇷 FA"
     return f"👤 {html.escape(user.full_name or '')} | {uname} | <code>{user.id}</code> | {lang_badge}"
 
 
-def order_caption(order: Order, user: User) -> str:
+async def resolve_discount_code(session: AsyncSession, order: Order) -> str | None:
+    if order.discount_code:
+        return order.discount_code
+    if order.discount_id:
+        d = await session.get(Discount, order.discount_id)
+        if d:
+            return d.code
+    return None
+
+
+def order_caption(order: Order, user: User | None, discount_code: str | None = None) -> str:
     curr = order.currency or "TMN"
     curr_badge = "💵 USDT (دلار)" if curr == "USD" else "🇮🇷 تومان"
+    code = discount_code or order.discount_code
     lines = [
         f"🧾 <b>سفارش #{order.id}</b> ({curr_badge})",
         user_line(user),
         f"📦 {html.escape(order.product_title)} × {order.quantity}",
         f"💰 مبلغ کل: {fmt_money(order.subtotal, curr)}",
     ]
-    if order.discount_amount:
-        lines.append(f"🏷 تخفیف: {fmt_money(order.discount_amount, curr)}")
+    if order.discount_amount or code:
+        code_part = f" (کد: <code>{html.escape(code)}</code>)" if code else ""
+        lines.append(f"🏷 تخفیف: {fmt_money(order.discount_amount, curr)}{code_part}")
     if order.paid_gift or order.paid_cash:
         lines.append(
             f"👛 از کیف پول: {fmt_money(order.paid_cash, curr)} نقدی + {fmt_money(order.paid_gift, curr)} هدیه"
@@ -77,7 +93,7 @@ def order_caption(order: Order, user: User) -> str:
         lines.append(f"📝 اطلاعات خریدار: {len(items)}/{order.quantity} ثبت شده")
     lines.append("")
     lines.append(f"وضعیت: {STATUS_FA.get(order.status, order.status)}")
-    if order.status == OrderStatus.REJECTED and order.reject_reason:
+    if order.status in (OrderStatus.REJECTED, OrderStatus.CANCELLED) and order.reject_reason:
         lines.append(f"دلیل: {html.escape(order.reject_reason)}")
     return "\n".join(lines)
 
@@ -110,18 +126,49 @@ def review_kb(kind: str, ref_id: int) -> InlineKeyboardMarkup:
 
 
 def delivery_kb(order: Order) -> InlineKeyboardMarkup | None:
-    if order.status == OrderStatus.AWAITING_DELIVERY and order.requires_input:
-        return InlineKeyboardMarkup(
-            inline_keyboard=[
+    rows: list[list[InlineKeyboardButton]] = []
+    if order.status == OrderStatus.AWAITING_DELIVERY:
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text="⚙️ انتقال به در حال پردازش",
+                    callback_data=ReviewCb(kind="order", a="proc", id=order.id).pack(),
+                )
+            ]
+        )
+    elif order.status == OrderStatus.PROCESSING:
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text="✅ اتمام پردازش (فعال‌سازی ریپلای تحویل)",
+                    callback_data=ReviewCb(kind="order", a="done", id=order.id).pack(),
+                )
+            ]
+        )
+
+    if order.status in (
+        OrderStatus.AWAITING_DELIVERY,
+        OrderStatus.PROCESSING,
+        OrderStatus.READY_TO_DELIVER,
+    ):
+        if order.requires_input:
+            rows.append(
                 [
                     InlineKeyboardButton(
                         text="🔄 درخواست اصلاح اطلاعات از خریدار",
                         callback_data=ReviewCb(kind="order", a="rev", id=order.id).pack(),
                     )
                 ]
+            )
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text="❌ لغو سفارش و عودت به کیف پول",
+                    callback_data=ReviewCb(kind="order", a="fail", id=order.id).pack(),
+                )
             ]
         )
-    return None
+    return InlineKeyboardMarkup(inline_keyboard=rows) if rows else None
 
 
 async def get_admin_chat_ids(session: AsyncSession) -> list[int]:
@@ -155,7 +202,8 @@ async def notify_order(session: AsyncSession, bot: Bot, order: Order, user: User
     else:
         kb = delivery_kb(order)
         photo = None
-    await send_to_admins(session, bot, "order", order.id, order_caption(order, user), photo, kb)
+    dcode = await resolve_discount_code(session, order)
+    await send_to_admins(session, bot, "order", order.id, order_caption(order, user, discount_code=dcode), photo, kb)
 
 
 async def notify_topup(session: AsyncSession, bot: Bot, topup: TopUp, user: User) -> None:

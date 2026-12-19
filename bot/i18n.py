@@ -51,7 +51,70 @@ STRINGS: dict[str, dict[str, str]] = {
         "en": "📂 <b>{title}</b>\nSelect a product:",
     },
     "cat_empty": {"fa": "(محصولی در این دسته موجود نیست)", "en": "(No products in this category)"},
-    "prod_unavailable": {"fa": "این محصول در دسترس نیست.", "en": "This product is unavailable."},
+    "prod_unavailable": {"fa": "این محصول در حال حاضر ناموجود است.", "en": "This product is currently out of stock."},
+    "prod_not_found": {"fa": "محصول پیدا نشد.", "en": "Product not found."},
+    "out_of_stock_tag": {"fa": "⛔️ ناموجود", "en": "⛔️ Out of Stock"},
+    "prod_out_of_stock_line": {
+        "fa": "⛔️ وضعیت: <b>ناموجود</b> (می‌توانید اعلان موجود شدن را فعال کنید)",
+        "en": "⛔️ Status: <b>Out of Stock</b> (enable back-in-stock alert below)",
+    },
+    "stock_alert_on_btn": {"fa": "🔔 موجود شد خبرم کن", "en": "🔔 Notify Me When Available"},
+    "stock_alert_off_btn": {"fa": "🔕 لغو اعلان موجودی", "en": "🔕 Cancel Stock Alert"},
+    "stock_alert_added": {
+        "fa": "🔔 اعلان فعال شد! به محض موجود شدن این محصول به شما خبر می‌دهیم.",
+        "en": "🔔 Alert enabled! We'll notify you as soon as this product is back in stock.",
+    },
+    "stock_alert_removed": {
+        "fa": "🔕 اعلان موجود شدن این محصول لغو شد.",
+        "en": "🔕 Back-in-stock alert removed.",
+    },
+    "stock_alert_already_active": {
+        "fa": "✅ این محصول در حال حاضر موجود است و می‌توانید سفارش دهید.",
+        "en": "✅ This product is already in stock! You can order it now.",
+    },
+    "stock_back_in_stock_msg": {
+        "fa": "🎉 <b>محصول «{title}» دوباره موجود شد!</b>\n\nهم‌اکنون می‌توانید از طریق دکمه زیر مشخصات را ببینید و سفارش خود را ثبت کنید:",
+        "en": "🎉 <b>\"{title}\" is back in stock!</b>\n\nTap the button below to view details and place your order:",
+    },
+    "stock_buy_now_btn": {"fa": "🛒 مشاهده و خرید محصول", "en": "🛒 View & Order Now"},
+    "comments_btn": {"fa": "💬 نظرات کاربران ({count})", "en": "💬 Reviews ({count})"},
+    "comments_header": {"fa": "💬 <b>نظرات خریداران — {title}</b>", "en": "💬 <b>Buyer Reviews — {title}</b>"},
+    "comments_empty": {
+        "fa": "هنوز نظری برای این محصول ثبت نشده است.",
+        "en": "No reviews have been posted for this product yet.",
+    },
+    "comment_write_btn": {"fa": "✍️ ثبت نظر شما", "en": "✍️ Write a Review"},
+    "comment_Write_after_delivery_btn": {"fa": "✍️ ثبت نظر برای این محصول", "en": "✍️ Write a Review"},
+    "comment_pending_note": {
+        "fa": "⏳ نظر شما برای این محصول ثبت شده و در انتظار تایید ادمین است.",
+        "en": "⏳ Your review has been submitted and is awaiting admin approval.",
+    },
+    "comment_prompt": {
+        "fa": "✍️ نظر خود را درباره <b>{title}</b> در یک پیام متنی بنویسید و ارسال کنید:",
+        "en": "✍️ Please type and send your review for <b>{title}</b>:",
+    },
+    "comment_only_buyers": {
+        "fa": "فقط خریدارانی که سفارش این محصول را تحویل گرفته‌اند امکان ثبت نظر دارند.",
+        "en": "Only verified buyers who have received this product can post a review.",
+    },
+    "comment_already_exists": {
+        "fa": "شما قبلاً برای این محصول نظر ثبت کرده‌اید.",
+        "en": "You have already submitted a review for this product.",
+    },
+    "comment_too_long": {
+        "fa": "❗️ متن نظر حداکثر می‌تواند ۱۰۰۰ کاراکتر باشد. لطفاً کوتاه‌تر بنویسید:",
+        "en": "❗️ Review text must be at most 1,000 characters. Please shorten it:",
+    },
+    "comment_submitted": {
+        "fa": "✅ نظر شما ثبت شد و پس از تایید ادمین در صفحه محصول نمایش داده می‌شود. سپاس از همراهی شما! 🙏",
+        "en": "✅ Thank you! Your review was submitted and will appear once approved by admin. 🙏",
+    },
+    "comment_approved_user": {
+        "fa": "✅ نظر شما برای محصول <b>{title}</b> تایید و منتشر شد.",
+        "en": "✅ Your review for <b>{title}</b> has been approved and published.",
+    },
+    "prev_page_btn": {"fa": "⬅️ صفحه قبل", "en": "⬅️ Prev"},
+    "next_page_btn": {"fa": "صفحه بعد ➡️", "en": "Next ➡️"},
     "prod_price_unavailable": {
         "fa": "قیمت این محصول فعلاً قابل محاسبه نیست.",
         "en": "USD price is temporarily unavailable for this product.",
@@ -248,6 +311,22 @@ STRINGS: dict[str, dict[str, str]] = {
         "fa": "📝 تکمیل اطلاعات سفارش #{id}",
         "en": "📝 Complete Order #{id} Details",
     },
+    "active_orders_header": {
+        "fa": "⚙️ <b>سفارش‌های در جریان</b>",
+        "en": "⚙️ <b>Orders in Progress</b>",
+    },
+    "active_order_waiting_line": {
+        "fa": "⏳ سفارش #{id} — {title} (در انتظار شروع پردازش)",
+        "en": "⏳ Order #{id} — {title} (Awaiting processing)",
+    },
+    "active_order_processing_line": {
+        "fa": "⚙️ سفارش #{id} — {title} (در حال پردازش)",
+        "en": "⚙️ Order #{id} — {title} (Processing)",
+    },
+    "active_order_ready_line": {
+        "fa": "📬 سفارش #{id} — {title} (پردازش تکمیل شد — آماده تحویل)",
+        "en": "📬 Order #{id} — {title} (Processed — Ready for delivery)",
+    },
     "subs_header": {"fa": "📦 <b>اشتراک‌های من</b>", "en": "📦 <b>My Subscriptions</b>"},
     "renew_btn": {"fa": "🔁 تمدید #{id} ({title})", "en": "🔁 Renew #{id} ({title})"},
     "renew_unavailable": {
@@ -340,13 +419,21 @@ STRINGS: dict[str, dict[str, str]] = {
         "fa": "🎉 <b>سفارش #{id} ({title}) تحویل داده شد!</b>",
         "en": "🎉 <b>Order #{id} ({title}) has been delivered!</b>",
     },
+    "order_processing_user": {
+        "fa": "⚙️ سفارش <b>#{id} ({title})</b> توسط ادمین در وضعیت <b>«در حال پردازش»</b> قرار گرفت.\nپس از تکمیل فرآیند، اطلاعات محصول برای شما ارسال خواهد شد. 🙏",
+        "en": "⚙️ Your order <b>#{id} ({title})</b> is now <b>Being Processed</b> by our admin.\nYour product will be delivered here as soon as processing completes. 🙏",
+    },
+    "order_failed_refund_user": {
+        "fa": "❌ متاسفانه پردازش سفارش <b>#{id} ({title})</b> امکان‌پذیر نبود و سفارش لغو شد.\nدلیل: {reason}\n↩️ کل مبلغ پرداختی (<b>{amount}</b>) به کیف پول شما در ربات برگشت داده شد.",
+        "en": "❌ Unfortunately, order <b>#{id} ({title})</b> could not be fulfilled and was cancelled.\nReason: {reason}\n↩️ Your full payment (<b>{amount}</b>) has been refunded to your bot wallet.",
+    },
     "sub_reminder_1d": {"fa": "کمتر از ۱ روز", "en": "less than 1 day"},
     "sub_reminder_3d": {"fa": "کمتر از ۳ روز", "en": "less than 3 days"},
     "sub_reminder_msg": {
-        "fa": "⏰ یادآوری انقضای اشتراک\n\nاشتراک <b>#{id} ({title})</b> تا <b>{when}</b> دیگر منقضی می‌شود.",
-        "en": "⏰ Subscription Expiry Reminder\n\nYour subscription <b>#{id} ({title})</b> expires in <b>{when}</b>.",
+        "fa": "⏰ <b>یادآوری پایان اشتراک</b>\n\nاشتراک <b>#{id} ({title})</b> شما رو به پایان است ({remaining}).\nبرای جلوگیری از قطع دسترسی، می‌توانید با خرید محصول جدید اشتراک خود را تمدید کنید:",
+        "en": "⏰ <b>Subscription Expiry Reminder</b>\n\nYour subscription <b>#{id} ({title})</b> is expiring soon ({remaining}).\nTo keep uninterrupted access, please purchase a renewal below:",
     },
-    "sub_reminder_btn": {"fa": "🔁 تمدید اشتراک", "en": "🔁 Renew Subscription"},
+    "sub_reminder_btn": {"fa": "🔁 تمدید / خرید مجدد اشتراک", "en": "🔁 Renew / Repurchase"},
     "order_expired_refund": {
         "fa": "⌛️ مهلت ارسال رسید سفارش #{id} تمام شد و سفارش منقضی گردید.\n↩️ مبلغ {amount} رزروشده به کیف پول شما برگشت داده شد.",
         "en": "⌛️ Payment deadline for order #{id} expired.\n↩️ Reserved {amount} has been refunded to your wallet.",

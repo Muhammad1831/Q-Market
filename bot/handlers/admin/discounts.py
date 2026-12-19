@@ -5,15 +5,16 @@ from aiogram import F, Router
 from aiogram.fsm.context import FSMContext
 from aiogram.types import CallbackQuery, Message
 from aiogram.utils.keyboard import InlineKeyboardBuilder
-from sqlalchemy import select
+from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from bot.db.models import Discount
+from bot.db.models import Discount, Order, OrderStatus, User
 from bot.handlers.admin import AdmCb
 from bot.handlers.admin.panel import edit_or_send
 from bot.keyboards import MENU_BUTTONS
+from bot.services import notify
 from bot.states import AdminStates
-from bot.utils import fmt, fmt_cents, parse_int, parse_usd_cents
+from bot.utils import fmt, fmt_cents, fmt_money, parse_int, parse_usd_cents
 
 router = Router(name="admin_discounts")
 
@@ -34,10 +35,11 @@ async def _disc_list_view(session: AsyncSession):
             val = f"{fmt(d.value)} ت"
         uses = f"{d.used_count}/{d.max_uses}" if d.max_uses is not None else str(d.used_count)
         b.button(text=f"{icon} {d.code} ({val}) [{uses}]", callback_data=AdmCb(s="disc", a="toggle", id=d.id))
+        b.button(text="📋", callback_data=AdmCb(s="disc", a="uses", id=d.id))
         b.button(text="🗑", callback_data=AdmCb(s="disc", a="del", id=d.id))
     b.button(text="➕ ساخت کد تخفیف جدید", callback_data=AdmCb(s="disc", a="add"))
     b.button(text="🔙 بازگشت", callback_data=AdmCb(s="home"))
-    sizes = [2] * len(rows) + [1, 1]
+    sizes = [3] * len(rows) + [1, 1]
     b.adjust(*sizes)
     return "\n".join(lines), b.as_markup()
 
@@ -70,6 +72,45 @@ async def disc_del(call: CallbackQuery, callback_data: AdmCb, session: AsyncSess
     text, kb = await _disc_list_view(session)
     await edit_or_send(call, text, kb)
     await call.answer("حذف شد.")
+
+
+@router.callback_query(AdmCb.filter((F.s == "disc") & (F.a == "uses")))
+async def disc_uses(call: CallbackQuery, callback_data: AdmCb, session: AsyncSession):
+    d = await session.get(Discount, callback_data.id)
+    if not d:
+        return await call.answer("کد تخفیف پیدا نشد.", show_alert=True)
+    used_orders = (
+        await session.scalars(
+            select(Order)
+            .where(
+                or_(Order.discount_id == d.id, Order.discount_code == d.code),
+                Order.status != OrderStatus.DRAFT,
+            )
+            .order_by(Order.id.desc())
+            .limit(25)
+        )
+    ).all()
+    lines = [
+        f"📋 <b>سوابق استفاده از کد <code>{html.escape(d.code)}</code></b>",
+        f"دفعات مصرف فعلی: <b>{d.used_count}</b>" + (f" از {d.max_uses}" if d.max_uses else ""),
+        "",
+    ]
+    if not used_orders:
+        lines.append("هنوز سفارشی با این کد نهایی نشده است.")
+    for o in used_orders:
+        u = await session.get(User, o.user_id)
+        uname = f"@{u.username}" if (u and u.username) else (html.escape(u.full_name) if u else str(o.user_id))
+        curr = o.currency or "TMN"
+        st_label = notify.STATUS_FA.get(o.status, o.status).split("—")[0].strip()
+        dt_str = o.created_at.strftime("%Y-%m-%d %H:%M") if o.created_at else ""
+        lines.append(
+            f"• سفارش <b>#{o.id}</b> — {uname} (<code>{o.user_id}</code>)\n"
+            f"   تخفیف: <b>{fmt_money(o.discount_amount, curr)}</b> | {st_label} | {dt_str}"
+        )
+    b = InlineKeyboardBuilder()
+    b.button(text="🔙 بازگشت به کدهای تخفیف", callback_data=AdmCb(s="disc", a="list"))
+    await edit_or_send(call, "\n".join(lines), b.as_markup())
+    await call.answer()
 
 
 @router.callback_query(AdmCb.filter((F.s == "disc") & (F.a == "add")))

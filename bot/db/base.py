@@ -83,6 +83,7 @@ async def _migrate_sqlite(conn) -> None:
         ("faqs", "answer_en", "TEXT NOT NULL DEFAULT ''"),
         ("discounts", "currency", "VARCHAR(8) NOT NULL DEFAULT 'TMN'"),
         ("orders", "currency", "VARCHAR(8) NOT NULL DEFAULT 'TMN'"),
+        ("orders", "discount_code", "VARCHAR(64)"),
         ("orders", "input_prompt", "TEXT NOT NULL DEFAULT ''"),
         ("orders", "customer_inputs", "TEXT NOT NULL DEFAULT '[]'"),
         ("orders", "receipt_text", "TEXT"),

@@ -138,6 +138,15 @@ def test_callback_data_roundtrip():
         SubCb(a="renew", id=2),
         ReviewCb(kind="order", a="ok", id=4),
         ReviewCb(kind="order", a="rev", id=4),
+        ReviewCb(kind="order", a="proc", id=4),
+        ReviewCb(kind="order", a="done", id=4),
+        ReviewCb(kind="order", a="fail", id=4),
+        AdmCb(s="disc", a="uses", id=2),
+        AdmCb(s="prod", a="notify", id=3),
+        AdmCb(s="cmt", a="ok", id=5, extra="list_3_0"),
+        ShopCb(a="alrt", id=3),
+        ShopCb(a="cmts", id=3, n=1),
+        ShopCb(a="cadd", id=3),
     ]
     for cb in samples:
         packed = cb.pack()
